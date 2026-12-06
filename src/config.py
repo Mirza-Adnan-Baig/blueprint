@@ -4,6 +4,8 @@ os.environ, so every module sees the same values regardless of import order.
 Relative paths are resolved against the repo root, not the current working
 directory, so the service behaves the same whether it's started from
 Terminal or from a launchd job.
+
+Every setting here is explained for a human in SETTINGS.md.
 """
 
 from __future__ import annotations
@@ -22,33 +24,80 @@ def _path(name: str, default: str) -> Path:
     return p if p.is_absolute() else REPO_ROOT / p
 
 
+def _bool(name: str, default: str) -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 
-CODE_MODEL = os.environ.get("CODE_MODEL", "qwen2.5-coder:32b")
-NUM_CTX = int(os.environ.get("NUM_CTX", "32768"))
+# The two models offered in Open WebUI's model dropdown. "main" is the
+# default, "fallback" the second choice. One model answers everything:
+# routing, code, text answers and normal chat.
+MAIN_MODEL = os.environ.get("MAIN_MODEL", "qwen4:35b-a3b-nvfp4")
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "qwen3.8:27b")
+MODEL_CHOICES = {"main": MAIN_MODEL, "fallback": FALLBACK_MODEL}
 
-VISION_MODEL = os.environ.get("VISION_MODEL", "qwen2.5vl:32b")
-VISION_NUM_CTX = int(os.environ.get("VISION_NUM_CTX", "16384"))
-VISION_KEEP_ALIVE = os.environ.get("VISION_KEEP_ALIVE", "10m")
+# Context window per request, in tokens. Big documents never go into the
+# prompt whole (tables live in DuckDB, long text is searched first), so this
+# only has to hold the question, a short history and the relevant parts.
+NUM_CTX = int(os.environ.get("NUM_CTX", "131072"))
+
+# Thinking mode when the Pipe doesn't say otherwise: off, low or high.
+THINKING_DEFAULT = os.environ.get("THINKING_DEFAULT", "off").strip().lower()
+
+# Text documents: up to this many characters go to the model in full. A
+# longer document is searched first and only the best sections are sent.
+# About 4 characters per token, so 240000 characters is roughly 60000
+# tokens, half of NUM_CTX, leaving room for the answer and the history.
+TEXT_FULL_BUDGET_CHARS = int(os.environ.get("TEXT_FULL_BUDGET_CHARS", "240000"))
+
+# How many earlier chat messages go along with each question.
+HISTORY_MESSAGES = int(os.environ.get("HISTORY_MESSAGES", "6"))
 
 STORAGE_DIR = _path("STORAGE_DIR", "storage/ingested")
 DUCKDB_DIR = _path("DUCKDB_DIR", "storage/duckdb")
+EXPORT_DIR = _path("EXPORT_DIR", "storage/exports")
 LOG_FILE = _path("LOG_FILE", "logs/pipeline.log")
 
-SANDBOX_TIMEOUT_SECONDS = int(os.environ.get("SANDBOX_TIMEOUT_SECONDS", "30"))
+# Upload limits: a clear message instead of an endless wait.
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "200"))
+MAX_PDF_PAGES = int(os.environ.get("MAX_PDF_PAGES", "1500"))
+
+# OCR for scanned pages and photos: "auto" uses Apple's built-in text
+# recognition on a Mac, "off" switches OCR off.
+OCR_MODE = os.environ.get("OCR_MODE", "auto").strip().lower()
+OCR_LANGUAGES = [s.strip() for s in os.environ.get("OCR_LANGUAGES", "de-DE,en-US").split(",") if s.strip()]
+
+SANDBOX_TIMEOUT_SECONDS = int(os.environ.get("SANDBOX_TIMEOUT_SECONDS", "60"))
 SANDBOX_MEMORY_LIMIT_GB = float(os.environ.get("SANDBOX_MEMORY_LIMIT_GB", "8"))
 SANDBOX_MAX_CONCURRENT = int(os.environ.get("SANDBOX_MAX_CONCURRENT", "1"))
 DUCKDB_MEMORY_LIMIT = os.environ.get("DUCKDB_MEMORY_LIMIT", "6GB")
 
-# How many result rows reach the answer-phrasing prompt (the full count is
-# always reported alongside, so the model knows when it sees only a part).
+# How many result rows reach the answer prompt (the full count is always
+# reported alongside, and the full result can be downloaded as a file).
 MAX_RESULT_ROWS = int(os.environ.get("MAX_RESULT_ROWS", "200"))
 
 # How to read a number like "1.234" when a column gives no other clue:
 # "german" -> 1234 (thousands dot), "us" -> 1.234 (decimal point).
 NUMBER_FORMAT_DEFAULT = os.environ.get("NUMBER_FORMAT_DEFAULT", "german").lower()
 
-GC_MAX_AGE_HOURS = float(os.environ.get("GC_MAX_AGE_HOURS", "24"))
+# Automatic deletion of the pipeline's copies of uploaded documents, in
+# hours. 0 = never delete (testing phase). See STORAGE.md.
+GC_MAX_AGE_HOURS = float(os.environ.get("GC_MAX_AGE_HOURS", "0"))
+# Generated download files (CSV/Excel) are deleted after this many hours.
+EXPORT_MAX_AGE_HOURS = float(os.environ.get("EXPORT_MAX_AGE_HOURS", "72"))
 
-for _d in (STORAGE_DIR, DUCKDB_DIR, LOG_FILE.parent):
+# Disk warning (scripts/storage_report.py --check, run weekly).
+DISK_WARN_PERCENT = float(os.environ.get("DISK_WARN_PERCENT", "80"))
+ALERT_EMAIL_TO = os.environ.get("ALERT_EMAIL_TO", "").strip()
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_USER
+SMTP_STARTTLS = _bool("SMTP_STARTTLS", "true")
+
+OPENWEBUI_DATA_DIR = _path("OPENWEBUI_DATA_DIR", "~/open-webui-data")
+
+for _d in (STORAGE_DIR, DUCKDB_DIR, EXPORT_DIR, LOG_FILE.parent):
     _d.mkdir(parents=True, exist_ok=True)

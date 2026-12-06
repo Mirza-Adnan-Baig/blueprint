@@ -1,4 +1,86 @@
-# Opus fixes
+# Changes
+
+What changed in each version, newest first. Older entries mention files
+that were renamed since: ACCESS.md is now WEBUI.md, and the old
+two-model setup (qwen2.5) was replaced in 0.4.0.
+
+---
+
+## 0.4.0 (December 2026): new models, new document reader, new docs
+
+**Models**
+- Qwen4 (`qwen4:35b-a3b-nvfp4`, MLX) as the main model and Qwen3.8
+  (`qwen3.8:27b`) as the second choice. One model does everything:
+  routing, calculations, text answers, chat. The old qwen2.5 coder and
+  vision models are removed by the setup script.
+- Both models appear in Open WebUI's model list ("Dokumente (Qwen4)",
+  "Dokumente (Qwen3.8)"), so each chat can pick one.
+- A **Thinking** switch in the function's settings (off, low, high).
+- Context window 128K; the model stays loaded (`KEEP_ALIVE=-1`).
+
+**Reading documents**
+- **Docling** replaces pdfplumber and the vision model: PDFs, scans,
+  photos, Word and PowerPoint, with Apple's built-in OCR on the Mac.
+  Page numbers are kept everywhere.
+- Tables without ruling lines (typical invoices) are rebuilt from aligned
+  text when Docling finds no table on a page.
+- Excel and CSV: every sheet and **several tables per sheet**, with
+  headings; totals rows are flagged so they're never counted twice;
+  article numbers and postcodes stay text.
+- Clear messages for password-protected, old-format, empty, too big or
+  damaged files, in the user's language.
+
+**Answers**
+- The answer language is decided **in code** from each question, and a
+  final check rewrites the reply if the model switched language anyway.
+- English answers quote German document terms exactly, with the English
+  meaning in brackets (from a glossary made once per document).
+- **Several documents per chat:** newest by default, a named file when
+  the question names one, comparisons across documents, a clarifying
+  question when it's unclear, a request to re-upload when a document is
+  gone. Every answer says which document it used.
+- Text questions get page citations. Normal chat works without a
+  document.
+- **Downloads:** "give me the table as Excel/CSV" returns a cleaned file
+  as a link in the chat.
+- Prompts rewritten from scratch (`src/prompts.py`).
+
+**Open WebUI**
+- Pinned to **0.13.5** and locked down with fixed settings
+  (`ENABLE_PERSISTENT_CONFIG=false`): no OpenAI, no direct model access,
+  no sign ups, offline mode, no web search, sharing, code execution and
+  so on. Normal users get limited rights.
+- Custom logo from `~/blueprint-branding/logo.png`, re-applied after
+  every update.
+- Example questions under the message box.
+- Fixed: chat titles showed Open WebUI's internal task text.
+- Fixed: without a chat id (temporary chats, API) uploaded documents
+  weren't found.
+
+**Mac and operations**
+- The setup script sets the GPU memory limit to 56 GB, stops sleep and
+  turns on restart after a power cut (asks for the password once).
+- New scripts: `check_system.sh` (health check after updates),
+  `model_check.py` (compare models), `storage_report.py` (disk report,
+  weekly warning by notification and optional email), `cleanup_old.py`
+  (delete old chats and documents, dry run first, with database backup),
+  `apply_branding.py`.
+- Documents are kept until you delete them (`GC_MAX_AGE_HOURS=0`) during
+  the testing phase.
+- Logs can no longer fill the disk (rotation and trimming).
+- New samples: an invoice PDF and a contract PDF with known answers.
+
+**Docs**
+- Split into README (start here), SETUP, WEBUI (replaces ACCESS),
+  USER_GUIDE, SETTINGS, UPDATES, STORAGE, TROUBLESHOOTING, ARCHITECTURE
+  (with a diagram) and this file.
+
+**Checked with:** 71 offline tests, and an end-to-end run against a real
+Open WebUI 0.13.5 with the setup script's exact settings.
+
+---
+
+## 0.3: first full review
 
 A full review of the repository, done before anything is installed on the
 Mac Studio. Every file was read, the suspected problems were reproduced by
@@ -13,9 +95,9 @@ too, and the whole chain was tested end to end through a real Open WebUI.
 
 ---
 
-## Critical: would have stopped it working, or given wrong numbers
+### Critical: would have stopped it working, or given wrong numbers
 
-### 1. Open WebUI never passed the uploaded file to the Pipe
+#### 1. Open WebUI never passed the uploaded file to the Pipe
 **Where:** `openwebui/pipe_function.py`
 
 **What was wrong:** the Pipe looked for the attached file and the chat id
@@ -31,7 +113,7 @@ file.
 **Fix:** the Pipe now reads `__files__` and `__chat_id__`, and reads the
 file name from the place Open WebUI really puts it.
 
-### 2. The Pipe froze Open WebUI for every user while it worked
+#### 2. The Pipe froze Open WebUI for every user while it worked
 **Where:** `openwebui/pipe_function.py`
 
 **What was wrong:** the Pipe was a "sync generator". Open WebUI runs that
@@ -45,7 +127,7 @@ the finished answer at the end. A status line above the answer shows what
 is happening and for how long. In the live test, Open WebUI answered other
 requests in 0.01 seconds while a question was being processed.
 
-### 3. German numbers with a thousands dot were read as decimals
+#### 3. German numbers with a thousands dot were read as decimals
 **Where:** `src/german.py`
 
 **What was wrong:** in a column like `1.234 / 2.500 / 750`, nothing tells
@@ -65,7 +147,7 @@ Currency signs, "EUR", "%" and "Stk." are removed first. A small
 programming mistake in the old check (`&` used where "and" was meant) is
 gone with it.
 
-### 4. Tables running over several PDF pages were split, and lost rows
+#### 4. Tables running over several PDF pages were split, and lost rows
 **Where:** `src/smart_router.py`
 
 **What was wrong:** each page's table was stored as a separate table, and
@@ -87,9 +169,9 @@ page that contains a table is never sent to the vision model.
 
 ---
 
-## High: whole groups of real files would have failed
+### High: whole groups of real files would have failed
 
-### 5. CSV files saved by German Excel failed to load
+#### 5. CSV files saved by German Excel failed to load
 **Where:** `src/smart_router.py`
 
 **What was wrong:** CSV files were read as UTF-8 only. Excel on Windows
@@ -99,7 +181,7 @@ saves "CSV" in a different character set (Windows-1252), so the first
 **Fix:** UTF-8 is tried first, then Windows-1252, then Latin-1. The
 separator (semicolon, comma, tab) is taken from the header line.
 
-### 6. A PDF table with two empty header cells crashed the whole upload
+#### 6. A PDF table with two empty header cells crashed the whole upload
 **Where:** `src/smart_router.py`
 
 **What was wrong:** merged header cells produce several empty column
@@ -109,7 +191,7 @@ entire document was rejected.
 **Fix:** empty headers become `column_1`, `column_2`, ...; repeated names
 become `Menge_2`, `Menge_3`, ...
 
-### 7. Tables in scanned documents could not be added up
+#### 7. Tables in scanned documents could not be added up
 **Where:** `src/smart_router.py`
 
 **What was wrong:** the vision model returns a scanned table as a markdown
@@ -120,7 +202,7 @@ add up or count text reliably.
 (and joined across pages like the others). The full transcription is
 still kept as text as well.
 
-### 8. The Pipe gave up long before the service had finished
+#### 8. The Pipe gave up long before the service had finished
 **Where:** `openwebui/pipe_function.py`
 
 **What was wrong:** the Pipe waited 2 minutes for a document and 3 minutes
@@ -137,9 +219,9 @@ waits.
 
 ---
 
-## Medium
+### Medium
 
-### 9. Some results reached the answer model incomplete
+#### 9. Some results reached the answer model incomplete
 **Where:** `src/execution_sandbox.py`, `src/pipeline_api.py`
 
 **What was wrong:** a pandas "Series" (what a "total per article" query
@@ -150,7 +232,7 @@ long results had no limit and could overflow what the model can read.
 Results over 200 rows are cut, and say so together with the full row
 count, so the answer can mention that only part is shown.
 
-### 10. The 8 GB memory limit applied to each question, not in total
+#### 10. The 8 GB memory limit applied to each question, not in total
 **Where:** `src/execution_sandbox.py`
 
 **What was wrong:** four people asking at the same time could have used
@@ -161,7 +243,7 @@ looks like a frozen machine).
 others wait their turn. Also, only one document is read at a time, so two
 scans can't force Ollama to swap models back and forth for every page.
 
-### 11. Some file reading and writing got past the sandbox
+#### 11. Some file reading and writing got past the sandbox
 **Where:** `src/execution_sandbox.py`
 
 **What was wrong:** numpy's file functions (`np.save`, `np.loadtxt`, ...)
@@ -171,7 +253,7 @@ and several pandas file functions were not blocked.
 refused, as are numpy's file functions. Harmless conversions like
 `to_dict` still work.
 
-### 12. The setup script carried on when the Ollama desktop app was running
+#### 12. The setup script carried on when the Ollama desktop app was running
 **Where:** `scripts/setup_mac.sh`
 
 **What was wrong:** the desktop app holds Ollama's port. The script only
@@ -183,7 +265,7 @@ desktop app, so it reported success while the memory settings
 stops with a clear message if something else holds it. After starting
 Ollama, it checks that the program answering is really the new one.
 
-### 13. Every follow-up question would have read the document again
+#### 13. Every follow-up question would have read the document again
 **Where:** `openwebui/pipe_function.py`, `src/pipeline_api.py`
 
 **What was wrong:** Open WebUI sends the chat's files along with later
@@ -198,9 +280,9 @@ and even after a restart, go straight to the right document.
 
 ---
 
-## Low
+### Low
 
-### 14. The memory limit could be fooled by macOS memory compression
+#### 14. The memory limit could be fooled by macOS memory compression
 **Where:** `src/execution_sandbox.py`
 
 **What was wrong:** when memory gets tight, macOS compresses a program's
@@ -214,7 +296,7 @@ old figure if they disagree, so a wrong reading can never kill normal
 calculations. *This part can only be tested on the Mac itself; see the
 last section.*
 
-### 15. A reply without a code block was not retried
+#### 15. A reply without a code block was not retried
 **Where:** `src/pipeline_api.py`
 
 **What was wrong:** if the model answered in words instead of code, the
@@ -225,21 +307,21 @@ about what was missing.
 
 ---
 
-## Found while testing the fixes
+### Found while testing the fixes
 
-### 16. pandas turned Excel text cells into numbers the wrong way
+#### 16. pandas turned Excel text cells into numbers the wrong way
 Excel cells that hold "1.234" **as text** were silently turned into the
 number 1.234 by pandas before the German handling could see them. Excel
 files are now read keeping every cell's own type, so real numbers stay
 exact, dates stay dates, and text goes through the German handling.
 
-### 17. Open WebUI's background jobs ran full calculations
+#### 17. Open WebUI's background jobs ran full calculations
 Open WebUI sends its own background jobs (making a chat title, search
 queries, tag suggestions) to the model used in the chat, which is this
 Pipe. Each one ran a full calculation. They now get an instant empty
 reply.
 
-### 18. With "File Context" on, the question arrived wrapped in Open WebUI's template
+#### 18. With "File Context" on, the question arrived wrapped in Open WebUI's template
 Open WebUI 0.11 puts its own search instructions and file excerpts in
 front of the user's question. The Pipe passed all of that on as "the
 question", and the answers came back with citation marks like "[1]". The
@@ -248,7 +330,7 @@ explains how to switch File Context off for this model.
 
 ---
 
-## Other improvements made along the way
+### Other improvements made along the way
 
 - The setup script now also installs and starts the pipeline service and
   the hourly cleanup as background services, and runs the tests, so there
@@ -266,7 +348,7 @@ explains how to switch File Context off for this model.
 
 ---
 
-## How this was checked
+### How this was checked
 
 - **Automatic tests:** 49, all passing. Problems 1, 3 to 11, 13, 15, 16,
   17 and 18 each have a test that fails on the old code and passes on
@@ -284,7 +366,7 @@ explains how to switch File Context off for this model.
   - the same file sent again: not read a second time
   - Open WebUI stayed responsive during every question
 
-## Still to check on the Mac Studio
+### Still to check on the Mac Studio
 
 These depend on the real hardware or the real big models and can't be
 tested on a different PC:
@@ -302,13 +384,13 @@ tested on a different PC:
 
 ---
 
-# Second review
+## 0.3.1: second review
 
 A second full review, looking especially at SETUP.md from the point of
 view of someone setting up the real Mac. Two of the problems were found
 by testing against Open WebUI itself, not by reading the code.
 
-### A. Scanned PDFs were rejected by Open WebUI before the pipeline saw them
+#### A. Scanned PDFs were rejected by Open WebUI before the pipeline saw them
 **What was wrong:** with its default settings, Open WebUI indexes every
 uploaded file for its own search. A scanned PDF has no text, so Open
 WebUI marks the upload as failed ("The content provided is empty").
@@ -318,7 +400,7 @@ with **Bypass Embedding and Retrieval** switched on.
 **Fix:** SETUP.md section 5 now has a required step to switch that
 setting on (it also makes uploads faster), plus a troubleshooting entry.
 
-### B. Photos and image scans never reached the pipeline
+#### B. Photos and image scans never reached the pipeline
 **What was wrong:** Open WebUI doesn't pass a JPG or PNG to a Pipe as a
 file. It embeds the picture in the message itself. The Pipe only looked
 at files, so pictures were silently ignored.
@@ -330,7 +412,7 @@ Pictures in WebP, GIF, TIFF or BMP are converted to PNG for the vision
 model. SETUP.md tells you to leave the model's **Vision** capability on,
 and section 7 adds a photo test.
 
-### C. The "switch off OpenAI" setting didn't work on an existing Open WebUI
+#### C. The "switch off OpenAI" setting didn't work on an existing Open WebUI
 **What was wrong:** Open WebUI saves its connection settings in its own
 database on first start and ignores the environment variables after
 that. The Open WebUI already on the Mac would have kept its OpenAI
@@ -341,7 +423,7 @@ re-create it with new settings.
 Admin Panel, for every kind of installation, with a check that Ollama
 answers.
 
-### D. A logo on a cover page loaded the vision model
+#### D. A logo on a cover page loaded the vision model
 **What was wrong:** any short page with any image counted as a scan. A
 normal PDF whose cover page has a logo and a title loaded the 21 GB
 vision model for nothing, which takes about a minute.
@@ -349,7 +431,7 @@ vision model for nothing, which takes about a minute.
 **Fix:** a page counts as a scan only if images cover at least 30% of
 it.
 
-### Also improved in SETUP.md
+#### Also improved in SETUP.md
 - Which part of section 5 applies to which kind of installation, and
   that "Settings inside Open WebUI" is always needed.
 - How big the Open WebUI download is (option A).
@@ -362,7 +444,7 @@ and the scanned-PDF upload test against Open WebUI 0.11 described in A.
 
 ---
 
-# Update for a fully reset Mac
+## 0.3.2: update for a fully reset Mac
 
 The Mac Studio was reset and has nothing installed, so SETUP.md no
 longer has to inspect and keep an existing Open WebUI or Ollama.
@@ -383,3 +465,8 @@ longer has to inspect and keep an existing Open WebUI or Ollama.
 - **Admin chat access** can be switched off with one line in `.env`
   (`OPENWEBUI_ADMIN_CHAT_ACCESS=false`) and running the script again,
   instead of editing service files by hand (ACCESS.md section 7).
+
+
+---
+
+**Next:** back to [README.md](README.md), the map of all documents.

@@ -10,11 +10,13 @@ Five layers:
   1. AST check before anything runs: only a small set of imports is allowed,
      file/process calls are rejected, and the generated code cannot touch
      the `duckdb` module directly -- only the prepared connection `con`.
-  2. DuckDB connection locked down: read-only, no access to files outside
-     the document's own database (`enable_external_access = false`, which
-     blocks SQL like `SELECT * FROM read_csv('/any/path')`), no extension
-     downloads, and its own memory limit (it spills to a temp dir instead
-     of growing past it).
+  2. DuckDB connection locked down: the chat's document databases are
+     attached read-only (one schema per document: d1, d2, ...), then all
+     access to other files is switched off (`enable_external_access =
+     false`, which blocks SQL like `SELECT * FROM read_csv('/any/path')` and
+     attaching anything else) and the settings are locked so the code
+     can't switch it back on. No extension downloads, and its own memory
+     limit (it spills to a temp dir instead of growing past it).
   3. A separate subprocess -- a crash or hang cannot take down the API.
   4. A hard wall-clock timeout, enforced by killing the subprocess.
   5. A hard memory cap, enforced by a watchdog in THIS process that
@@ -94,6 +96,7 @@ _slots = threading.BoundedSemaphore(max(1, config.SANDBOX_MAX_CONCURRENT))
 class SandboxResult:
     success: bool
     result: object | None = None
+    export: dict | None = None
     stdout: str = ""
     error: str | None = None
     peak_memory_mb: float = 0.0
@@ -140,14 +143,55 @@ import duckdb
 import pandas as pd
 import numpy as np
 
-con = duckdb.connect({db_path!r}, read_only=True, config={{
+con = duckdb.connect(":memory:", config={{
     "memory_limit": {duckdb_memory_limit!r},
     "temp_directory": {temp_dir!r},
     "autoinstall_known_extensions": False,
     "autoload_known_extensions": False,
 }})
+for __alias, __path in {databases!r}:
+    con.execute(f"ATTACH '{{__path}}' AS {{__alias}} (READ_ONLY)")
+if len({databases!r}) == 1:
+    con.execute(f"USE {{{databases!r}[0][0]}}")
 con.execute("SET enable_external_access = false")
+con.execute("SET lock_configuration = true")
 del duckdb
+
+
+# Newer DuckDB removed fetchone() from query results; models trained on
+# older code still write con.sql(...).fetchone(). This keeps it working.
+class _SandboxRelation:
+    def __init__(self, rel):
+        self._rel = rel
+
+    def fetchone(self):
+        rows = self._rel.limit(1).fetchall()
+        return rows[0] if rows else None
+
+    def __getattr__(self, name):
+        return getattr(self._rel, name)
+
+    def __repr__(self):
+        return repr(self._rel)
+
+
+class _SandboxConnection:
+    def __init__(self, raw):
+        self._raw = raw
+
+    def sql(self, query, *args, **kwargs):
+        rel = self._raw.sql(query, *args, **kwargs)
+        return _SandboxRelation(rel) if rel is not None else None
+
+    query = sql
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+con = _SandboxConnection(con)
+
+export = None
 
 {user_code}
 
@@ -188,8 +232,21 @@ try:
 except NameError:
     raise SystemExit("generated code never assigned a `result` variable")
 
+__export_info = None
+if isinstance(export, pd.Series):
+    export = export.to_frame()
+if isinstance(export, pd.DataFrame) and {export_path!r}:
+    if not isinstance(export.index, pd.RangeIndex):
+        export = export.reset_index()
+    if {export_path!r}.endswith(".xlsx"):
+        export.to_excel({export_path!r}, index=False)
+    else:
+        # Semicolon and decimal comma: opens correctly in German Excel.
+        export.to_csv({export_path!r}, index=False, sep=";", decimal=",", encoding="utf-8-sig")
+    __export_info = {{"rows": len(export), "columns": [str(c) for c in export.columns]}}
+
 print("__SANDBOX_RESULT_START__")
-print(json.dumps(payload, default=str, ensure_ascii=False))
+print(json.dumps({{"result": payload, "export": __export_info}}, default=str, ensure_ascii=False))
 print("__SANDBOX_RESULT_END__")
 """
 
@@ -269,11 +326,18 @@ def _kill_tree(proc: psutil.Process) -> None:
 
 
 def run_generated_code(
-    doc_id: str,
+    documents: dict[str, str] | str,
     code: str,
     timeout_seconds: float | None = None,
     memory_limit_gb: float | None = None,
+    export_path: str | None = None,
 ) -> SandboxResult:
+    """Run generated code with the given documents attached.
+
+    `documents` maps alias -> doc_id ({"d1": "ab12...", "d2": ...}); a plain
+    doc_id means a single document as d1. If `export_path` is given and the
+    code assigns a DataFrame to `export`, it is written there (.csv or .xlsx).
+    """
     timeout_seconds = timeout_seconds or config.SANDBOX_TIMEOUT_SECONDS
     memory_limit_bytes = int((memory_limit_gb or config.SANDBOX_MEMORY_LIMIT_GB) * 1024**3)
 
@@ -282,21 +346,27 @@ def run_generated_code(
     except UnsafeCodeError as e:
         return SandboxResult(success=False, error=str(e))
 
-    path = db_path(doc_id)
-    if not path.exists():
-        return SandboxResult(success=False, error=f"no ingested data for doc_id={doc_id}")
+    if isinstance(documents, str):
+        documents = {"d1": documents}
+    databases = []
+    for alias, doc_id in documents.items():
+        path = db_path(doc_id)
+        if not path.exists():
+            return SandboxResult(success=False, error=f"no ingested data for doc_id={doc_id}")
+        databases.append((alias, path.as_posix().replace("'", "''")))
 
     with _slots:
-        return _run(path, code, timeout_seconds, memory_limit_bytes)
+        return _run(databases, code, timeout_seconds, memory_limit_bytes, export_path)
 
 
-def _run(path: Path, code: str, timeout_seconds: float, memory_limit_bytes: int) -> SandboxResult:
+def _run(databases: list, code: str, timeout_seconds: float, memory_limit_bytes: int, export_path: str | None) -> SandboxResult:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         script_path = tmp_path / "run.py"
         script_path.write_text(
             _WRAPPER_TEMPLATE.format(
-                db_path=str(path),
+                databases=databases,
+                export_path=export_path or "",
                 duckdb_memory_limit=config.DUCKDB_MEMORY_LIMIT,
                 temp_dir=str(tmp_path / "spill"),
                 user_code=code,
@@ -310,14 +380,20 @@ def _run(path: Path, code: str, timeout_seconds: float, memory_limit_bytes: int)
         out_path, err_path = tmp_path / "stdout.txt", tmp_path / "stderr.txt"
         with open(out_path, "w", encoding="utf-8") as out_f, open(err_path, "w", encoding="utf-8") as err_f:
             popen = subprocess.Popen([sys.executable, str(script_path)], cwd=tmp, stdout=out_f, stderr=err_f)
-            proc = psutil.Process(popen.pid)
+            try:
+                proc = psutil.Process(popen.pid)
+            except psutil.NoSuchProcess:
+                proc = None  # finished before the watchdog could attach
 
             started = time.monotonic()
             peak = 0
             killed_reason = None
 
-            while popen.poll() is None:
-                used = _tree_memory_bytes(proc)
+            while proc is not None and popen.poll() is None:
+                try:
+                    used = _tree_memory_bytes(proc)
+                except psutil.NoSuchProcess:
+                    break
                 peak = max(peak, used)
                 if used > memory_limit_bytes:
                     killed_reason = (
@@ -327,10 +403,14 @@ def _run(path: Path, code: str, timeout_seconds: float, memory_limit_bytes: int)
                 elif time.monotonic() - started > timeout_seconds:
                     killed_reason = f"execution exceeded {timeout_seconds:g}s and was killed"
                 if killed_reason:
-                    _kill_tree(proc)
+                    try:
+                        _kill_tree(proc)
+                    except psutil.NoSuchProcess:
+                        pass
                     popen.wait()
                     break
                 time.sleep(POLL_INTERVAL_SECONDS)
+            popen.wait()
 
         stdout = out_path.read_text(encoding="utf-8", errors="replace")
         stderr = err_path.read_text(encoding="utf-8", errors="replace")
@@ -350,4 +430,6 @@ def _run(path: Path, code: str, timeout_seconds: float, memory_limit_bytes: int)
     except json.JSONDecodeError:
         return SandboxResult(success=False, error="result was not JSON-serializable", stdout=stdout, peak_memory_mb=peak_mb)
 
-    return SandboxResult(success=True, result=payload, stdout=stdout, peak_memory_mb=peak_mb)
+    return SandboxResult(
+        success=True, result=payload.get("result"), export=payload.get("export"), stdout=stdout, peak_memory_mb=peak_mb
+    )

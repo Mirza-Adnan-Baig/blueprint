@@ -6,6 +6,9 @@ storage/ingested/*
 !storage/ingested/.gitkeep
 storage/duckdb/*
 !storage/duckdb/.gitkeep
+storage/exports/*
+!storage/exports/.gitkeep
 logs/*
 !logs/.gitkeep
 .DS_Store
+.pytest_cache/

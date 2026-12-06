@@ -1,126 +1,117 @@
 """
-The Traffic Cop: the FastAPI service that ties everything together.
+The pipeline service (FastAPI, port 8080, reachable only from this Mac).
 
-  POST /ingest  file (+ optional source_id, chat_id) in, doc_id + schema out
-  POST /query   question + doc_id (or chat_id) in, computed answer out
+  POST /ingest        a file in, the chat's document list out
+  POST /query         a question in, the answer (and maybe a download) out
+  GET  /export/{id}   a generated CSV/Excel file
+  GET  /status        how many questions are being worked on right now
+  GET  /health        is the service up, which models are installed
 
-Flow for /query:
-  1. Build a prompt containing ONLY the schema summary (not the data) + the
-     question, ask the code model to write Python against the prepared
-     DuckDB connection `con`, assigning its answer to `result`.
-  2. Extract the code block, run it in execution_sandbox.
-  3. On failure (no code block, or the code failed), show the model its
-     code and the exact error once and let it retry.
-  4. On success, ask the model to phrase `result` in plain language,
-     without inventing any number that isn't in it.
+How a question is answered (/query):
 
-Registry (storage/duckdb/registry.json): remembers which uploaded file
-(`source_id`, Open WebUI's file id) became which doc_id, and which document
-each chat is currently about (`chat_id`). So a file attached once is never
-ingested twice, follow-up questions without a new attachment still know
-their document, and both survive restarts of this service and of Open
-WebUI.
-
-Only one ingestion runs at a time. Two scanned PDFs at once would make
-Ollama swap two 32B models in and out of memory for every page.
-
-Every call to the code model uses keep_alive: -1, so it stays resident in
-memory between questions. The vision model is never called from here,
-only from smart_router during ingestion, which evicts it afterwards.
+  1. The answer language is decided by code from the question itself
+     (language.py): English question -> English answer, German -> German.
+  2. ROUTER: the model looks at the chat's documents (a short overview of
+     each) and the question, and decides: table calculation, text reading,
+     normal chat, or a clarifying question; and which document(s).
+     Default: the newest document. A document named by the user ("in
+     Lager.xlsx", "the first invoice") is used instead.
+  3a. table: the model writes Python/SQL against the document tables; it
+      runs in the sandbox; on an error it gets one retry with the error
+      message. The exact result is phrased by the model. If the tables
+      can't answer it, the text is tried next.
+  3b. text: the best-matching passages (or the whole text, if short) go to
+      the model, which answers with page numbers.
+  3c. chat: normal conversation.
+  3d. clarify: the model's one-line question goes back to the user.
+  4. LANGUAGE GUARD: if the reply came out in the wrong language anyway, it
+     is rewritten once.
 
 Endpoints are plain `def`, not `async def`: the work inside is blocking
 (model calls, file parsing, the sandbox), and FastAPI runs plain `def`
-endpoints in a thread pool so one long ingestion doesn't freeze /health
-or other requests.
+endpoints in a thread pool, so one long upload doesn't block /status.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
+import math
 import re
 import shutil
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-import requests
 from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 import config
 import data_layer
-from data_layer import load_into_duckdb, schema_summary
+import llm
+import prompts
+import registry
 from execution_sandbox import run_generated_code
-from smart_router import ingest_file, warm_code_model
+from language import LANGUAGE_NAMES, detect_language
+from smart_router import IngestError, ingest_file, warm_converter
 
 MAX_RESULT_CHARS = 20000
+HISTORY_CHARS_PER_MESSAGE = 800
 
 _ingest_lock = threading.Lock()
-_registry_lock = threading.Lock()
+_busy_lock = threading.Lock()
+_busy = 0
 
+# At most 10 MB per file and 5 old files (pipeline.log.1 ... .5), so the
+# log can never fill the disk.
 logging.basicConfig(
-    filename=str(config.LOG_FILE),
-    encoding="utf-8",
+    handlers=[logging.handlers.RotatingFileHandler(
+        config.LOG_FILE, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8",
+    )],
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger("pipeline")
 
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    await run_in_threadpool(warm_code_model)
+    await run_in_threadpool(llm.warm, config.MAIN_MODEL)
+    await run_in_threadpool(warm_converter)
     yield
 
 
 app = FastAPI(title="Document Intelligence Pipeline", lifespan=_lifespan)
 
-CODE_SYSTEM_PROMPT = """You write short Python that answers questions about a document's data.
 
-Environment:
-- `con` is an open, read-only DuckDB connection to this document's tables.
-  DuckDB is a local, multithreaded SQL engine running on this machine.
-- `pd` (pandas) and `np` (numpy) are already imported.
+# --- helpers ------------------------------------------------------------------------------------
 
-Rules:
-- Prefer SQL through `con` for aggregations, counts, sums, grouping, joins,
-  filtering, sorting and window functions, e.g.
-      result = con.sql("SELECT part, SUM(qty) AS total FROM data GROUP BY part").df()
-  Do the heavy work in SQL; only bring the small, final result into pandas.
-- Do NOT load a whole large table into pandas just to aggregate it.
-- Do NOT import duckdb or open any other connection -- use `con`.
-- Do not read or write files. Do not print.
-- Assign your final answer to a variable named exactly `result`: a number,
-  string, list, dict, or a small pandas DataFrame.
-- Use ONLY the table and column names given in the schema. Quote names
-  with double quotes in SQL if they contain spaces or special characters.
-- Output ONLY a single ```python code block, nothing else.
-"""
-
-ANSWER_SYSTEM_PROMPT = """You answer the user's question using ONLY the computed result you are given.
-Do not recompute, round, or invent any number that isn't already in the result.
-If the result is empty or looks wrong, say so plainly instead of guessing.
-If the result says only the first rows are shown, say that the full result
-has total_rows rows and that you are showing only part of it.
-Answer in the same language the question was asked in.
-"""
+def _messages(language: str) -> dict:
+    return prompts.MESSAGES.get(language, prompts.MESSAGES["de"])
 
 
-def _call_code_model(system: str, prompt: str) -> str:
-    response = requests.post(
-        f"{config.OLLAMA_HOST}/api/generate",
-        json={
-            "model": config.CODE_MODEL,
-            "system": system,
-            "prompt": prompt,
-            "stream": False,
-            "keep_alive": -1,
-            "options": {"num_ctx": config.NUM_CTX, "temperature": 0},
-        },
-        timeout=300,
-    )
-    response.raise_for_status()
-    return response.json().get("response", "").strip()
+def _format_history(history: list[dict]) -> str:
+    lines = []
+    for message in history[-config.HISTORY_MESSAGES:]:
+        role = "User" if message.get("role") == "user" else "Assistant"
+        text = " ".join(str(message.get("content", "")).split())
+        if len(text) > HISTORY_CHARS_PER_MESSAGE:
+            text = text[:HISTORY_CHARS_PER_MESSAGE] + " ..."
+        if text:
+            lines.append(f"{role}: {text}")
+    return "\n".join(lines)
+
+
+def _previous_language(history: list[dict]) -> str | None:
+    for message in reversed(history):
+        if message.get("role") == "user" and message.get("content"):
+            return detect_language(str(message["content"]))
+    return None
 
 
 def _extract_code(text: str) -> str | None:
@@ -128,100 +119,15 @@ def _extract_code(text: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-def _registry_path():
-    return data_layer.DUCKDB_DIR / "registry.json"
-
-
-def _load_registry() -> dict:
-    path = _registry_path()
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return {"sources": data.get("sources", {}), "chats": data.get("chats", {})}
-        except (json.JSONDecodeError, OSError):
-            logger.exception("registry.json unreadable, starting a fresh one")
-    return {"sources": {}, "chats": {}}
-
-
-def _save_registry(registry: dict) -> None:
-    path = _registry_path()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(registry, indent=1), encoding="utf-8")
-    tmp.replace(path)
-
-
-def _remember(source_id: str | None, chat_id: str | None, doc_id: str) -> None:
-    with _registry_lock:
-        registry = _load_registry()
-        if source_id:
-            registry["sources"][source_id] = doc_id
-        if chat_id:
-            registry["chats"][chat_id] = doc_id
-        _save_registry(registry)
-
-
-def _known_doc(key: str, value: str | None) -> str | None:
-    """doc_id for a source/chat, only if its database still exists (the
-    cleanup job may have deleted it)."""
-    if not value:
+def _parse_json(text: str) -> dict | None:
+    match = re.search(r"\{.*\}", text or "", re.DOTALL)
+    if not match:
         return None
-    with _registry_lock:
-        doc_id = _load_registry()[key].get(value)
-    if doc_id and data_layer.db_path(doc_id).exists():
-        return doc_id
-    return None
-
-
-def _ingest_response(doc_id: str, **extra) -> dict:
-    return {"doc_id": doc_id, "schema": schema_summary(doc_id), **extra}
-
-
-@app.post("/ingest")
-def ingest(
-    file: UploadFile,
-    source_id: str | None = Form(None),
-    chat_id: str | None = Form(None),
-):
-    known = _known_doc("sources", source_id)
-    if known:
-        _remember(None, chat_id, known)
-        return _ingest_response(known, cached=True)
-
-    with _ingest_lock:
-        # Another request may have ingested the same file while this one waited.
-        known = _known_doc("sources", source_id)
-        if known:
-            _remember(None, chat_id, known)
-            return _ingest_response(known, cached=True)
-
-        doc_id = uuid.uuid4().hex[:12]
-        safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in (file.filename or "upload"))
-        dest = config.STORAGE_DIR / f"{doc_id}_{safe_name}"
-
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
-        try:
-            result = ingest_file(dest)
-            load_into_duckdb(doc_id, result)
-        except Exception as e:
-            logger.exception("ingest failed for %s", file.filename)
-            dest.unlink(missing_ok=True)
-            data_layer.db_path(doc_id).unlink(missing_ok=True)
-            raise HTTPException(status_code=422, detail=f"could not process file: {e}") from e
-
-    _remember(source_id, chat_id, doc_id)
-    logger.info(
-        "ingested doc_id=%s file=%s type=%s vision_pages=%s tables=%s",
-        doc_id, file.filename, result.source_type, result.metadata.get("vision_pages", 0),
-        len(result.tables),
-    )
-    return _ingest_response(
-        doc_id,
-        cached=False,
-        source_type=result.source_type,
-        metadata=result.metadata,
-    )
+    try:
+        value = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _result_text(result) -> str:
@@ -231,60 +137,404 @@ def _result_text(result) -> str:
     return text
 
 
-def _ask_for_code(prompt: str) -> tuple[str | None, str]:
-    raw = _call_code_model(CODE_SYSTEM_PROMPT, prompt)
-    return _extract_code(raw), raw
+def _ask(model: str, system: str, user: str, thinking: str, json_mode: bool = False, temperature: float = 0.0) -> str:
+    return llm.chat(
+        model,
+        [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        thinking=thinking,
+        json_mode=json_mode,
+        temperature=temperature,
+    )
+
+
+# --- upload -------------------------------------------------------------------------------------
+
+def _warnings_text(warnings: list[str], language: str, name: str) -> list[str]:
+    """Upload warnings worth showing to the user, in their language."""
+    shown = []
+    for w in warnings:
+        scans = re.match(r"(\d+) of (\d+) pages are scans", w)
+        if "scan quality is low" in w:
+            shown.append(
+                f"Note: {name} is a low-quality scan, so some characters may be misread. Please check important numbers."
+                if language == "en" else
+                f"Hinweis: {name} ist ein Scan in schlechter Qualität, einzelne Zeichen können falsch gelesen sein. Bitte wichtige Zahlen prüfen."
+            )
+        elif "could not be read completely" in w:
+            shown.append(
+                f"Note: some pages of {name} could not be read completely."
+                if language == "en" else f"Hinweis: Einige Seiten von {name} konnten nicht vollständig gelesen werden."
+            )
+        elif scans and language == "en":
+            shown.append(f"Note: {scans.group(1)} of {scans.group(2)} pages of {name} are scans and were read with text recognition (OCR).")
+        elif scans:
+            shown.append(f"Hinweis: {scans.group(1)} von {scans.group(2)} Seiten von {name} sind Scans und wurden per Texterkennung (OCR) gelesen.")
+    return shown
+
+
+def _build_glossary(result) -> dict[str, str]:
+    """English meanings of the document's German column names and headings,
+    made once at upload so English answers can explain them consistently."""
+    terms: list[str] = []
+    for name, df in result.tables.items():
+        terms += [str(c) for c in df.columns if c not in ("source_page", "is_total_row") and not str(c).startswith("column_")]
+        heading = result.table_info.get(name, {}).get("heading")
+        if heading:
+            terms.append(heading)
+    terms += [s["heading"] for s in result.sections if s.get("heading")][:30]
+    terms = list(dict.fromkeys(t.strip() for t in terms if t and t.strip() and not t.strip().isdigit()))[:150]
+    if not terms:
+        return {}
+    try:
+        reply = _ask(config.MAIN_MODEL, prompts.GLOSSARY, json.dumps(terms, ensure_ascii=False), "off", json_mode=True)
+        parsed = _parse_json(reply) or {}
+        return {str(k): str(v) for k, v in parsed.items() if str(k) in terms and v}
+    except llm.ModelError:
+        logger.warning("glossary skipped: model not reachable")
+        return {}
+
+
+@app.post("/ingest")
+def ingest(
+    file: UploadFile,
+    source_id: str | None = Form(None),
+    chat_id: str | None = Form(None),
+    language: str | None = Form(None),
+):
+    name = file.filename or "upload"
+    language = language if language in ("en", "de") else "de"
+
+    known = registry.known_source(source_id)
+    if not known:
+        with _ingest_lock:
+            # Another request may have read the same file while this one waited.
+            known = registry.known_source(source_id)
+            if not known:
+                doc_id = uuid.uuid4().hex[:12]
+                safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
+                dest = config.STORAGE_DIR / f"{doc_id}_{safe_name}"
+                with open(dest, "wb") as f:
+                    shutil.copyfileobj(file.file, f)
+                started = time.monotonic()
+                try:
+                    result = ingest_file(dest)
+                    glossary = _build_glossary(result)
+                    data_layer.load_into_duckdb(doc_id, result, glossary)
+                except IngestError as e:
+                    dest.unlink(missing_ok=True)
+                    data_layer.db_path(doc_id).unlink(missing_ok=True)
+                    logger.warning("ingest refused %s: %s %s", name, e.code, e.detail)
+                    message = _messages(language).get(e.code, _messages(language)["broken"])
+                    return JSONResponse(status_code=422, content={"message": message.format(name=name, detail=e.detail)})
+                except Exception:
+                    logger.exception("ingest failed for %s", name)
+                    dest.unlink(missing_ok=True)
+                    data_layer.db_path(doc_id).unlink(missing_ok=True)
+                    return JSONResponse(status_code=422, content={"message": _messages(language)["broken"].format(name=name, detail="")})
+                registry.remember(source_id, chat_id, doc_id, name, result.source_type)
+                logger.info(
+                    "ingested doc_id=%s file=%s type=%s tables=%s sections=%s %.1fs warnings=%s",
+                    doc_id, name, result.source_type, len(result.tables), len(result.sections),
+                    time.monotonic() - started, result.metadata.get("warnings"),
+                )
+                available, _ = registry.chat_documents(chat_id)
+                warnings = result.metadata.get("warnings", [])
+                return {"doc_id": doc_id, "cached": False, "warnings": warnings,
+                        "warnings_text": _warnings_text(warnings, language, name),
+                        "documents": [d["name"] for d in available]}
+
+    registry.remember(source_id, chat_id, known, name)
+    available, _ = registry.chat_documents(chat_id)
+    return {"doc_id": known, "cached": True, "warnings": [], "warnings_text": [], "documents": [d["name"] for d in available]}
+
+
+# --- questions ----------------------------------------------------------------------------------
+
+class QueryRequest(BaseModel):
+    question: str
+    chat_id: str | None = None
+    history: list[dict] = Field(default_factory=list)
+    model: str = "main"
+    thinking: str | None = None
+    language: str | None = None
+
+
+def _route(model, thinking, docs, missing, history_text, question, language_name) -> dict:
+    user = prompts.router_user(docs, [m["name"] for m in missing], history_text, question, language_name)
+    try:
+        reply = _ask(model, prompts.ROUTER, user, thinking, json_mode=True)
+    except llm.ModelError:
+        raise
+    route = _parse_json(reply) or {}
+    aliases = {d["alias"] for d in docs}
+    action = route.get("action") if route.get("action") in ("table", "text", "chat", "clarify") else None
+    chosen = [a for a in route.get("documents") or [] if a in aliases]
+    if action is None:
+        # Unreadable routing reply: fall back to the newest document.
+        newest = docs[-1]
+        action = "table" if data_layer.table_list(newest["doc_id"]) else "text"
+        logger.warning("router reply unreadable, defaulting to %s: %r", action, reply[:300])
+    if action in ("table", "text") and not chosen:
+        chosen = [docs[-1]["alias"]]
+    if action == "clarify" and not str(route.get("clarify_question") or "").strip():
+        action, chosen = ("table" if data_layer.table_list(docs[-1]["doc_id"]) else "text"), [docs[-1]["alias"]]
+    export = route.get("export") if route.get("export") in ("csv", "xlsx") else "none"
+    terms = [str(t) for t in route.get("search_terms") or [] if str(t).strip()][:12]
+    return {
+        "action": action,
+        "documents": chosen,
+        "export": export,
+        "search_terms": terms,
+        "clarify_question": str(route.get("clarify_question") or "").strip(),
+    }
+
+
+def _answer_from_tables(model, thinking, selected, route, question, language_name, history_text):
+    """Code -> sandbox -> phrased answer. Returns (answer, export) or None if
+    the tables couldn't answer it (the caller then tries the text)."""
+    schemas = "\n\n".join(
+        f'Document {d["alias"]}: "{d["name"]}"\n' + data_layer.schema_summary(d["doc_id"], d["alias"]) for d in selected
+    )
+    system = prompts.CODE + (prompts.CODE_EXPORT_RULE if route["export"] != "none" else "")
+    code_prompt = prompts.code_user(schemas, history_text, question, route["export"])
+
+    export_id = export_name = export_path = None
+    if route["export"] != "none":
+        export_id = uuid.uuid4().hex[:12]
+        stem = re.sub(r"[^\w.-]", "_", Path(selected[0]["name"]).stem)[:60] or "export"
+        export_name = f"{stem}_export.{route['export']}"
+        export_path = str(config.EXPORT_DIR / f"{export_id}__{export_name}")
+
+    documents = {d["alias"]: d["doc_id"] for d in selected}
+    raw = _ask(model, system, code_prompt, thinking)
+    code = _extract_code(raw)
+    outcome = run_generated_code(documents, code, export_path=export_path) if code else None
+    if outcome is None or not outcome.success:
+        error = "Your reply did not contain a ```python code block." if code is None else outcome.error
+        retry = (
+            f"{code_prompt}\n\nYour previous reply:\n{code or raw}\n\nfailed with this error:\n{error}\n\n"
+            f"Fix it and output only the corrected ```python code block."
+        )
+        code = _extract_code(_ask(model, system, retry, thinking))
+        outcome = run_generated_code(documents, code, export_path=export_path) if code else None
+    if outcome is None or not outcome.success:
+        logger.error("table answer failed: question=%r error=%s", question, outcome.error if outcome else "no code")
+        return None
+
+    result = outcome.result
+    if isinstance(result, dict) and "not_in_data" in result and any(data_layer.sections(d["doc_id"]) for d in selected):
+        logger.info("tables don't hold it (%s), trying the text", result.get("not_in_data"))
+        return None
+
+    gloss = {}
+    for d in selected:
+        gloss.update(data_layer.glossary(d["doc_id"]))
+    glossary_text = "\n".join(f"{k} -> {v}" for k, v in gloss.items()) if language_name == "English" else ""
+    export = None
+    export_note = ""
+    if outcome.export and export_path and Path(export_path).exists():
+        export = {"id": export_id, "name": export_name, "rows": outcome.export.get("rows")}
+        export_note = f"\nA download file was made: {export_name} ({outcome.export.get('rows')} rows). It is linked below your reply."
+    names = ", ".join(f'{d["alias"]} = "{d["name"]}"' for d in selected)
+    answer = _ask(
+        model, prompts.ANSWER,
+        prompts.answer_user(question, language_name, names, code, _result_text(result), glossary_text, export_note),
+        thinking,
+    )
+    logger.info("table answer peak_mem=%.0fMB code:\n%s\nresult: %s", outcome.peak_memory_mb, code, _result_text(result)[:2000])
+    return answer, export
+
+
+_TOKEN = re.compile(r"[\wäöüß]{3,}", re.IGNORECASE)
+
+
+def _passages(selected, terms: list[str], question: str) -> tuple[str, bool]:
+    """The document text for a text question: all of it if it fits, otherwise
+    the best-matching sections (plus each document's first section, which
+    usually names the parties, date and subject)."""
+    blocks = []
+    for d in selected:
+        overview = data_layer.overview(d["doc_id"])
+        for s in data_layer.sections(d["doc_id"]):
+            pages = ""
+            if s["page_from"]:
+                pages = f", p. {s['page_from']}" + (f"-{s['page_to']}" if s["page_to"] and s["page_to"] != s["page_from"] else "")
+            label = f'[{d["name"]}{pages}]' + (f' {s["heading"]}' if s["heading"] else "")
+            blocks.append({"doc": d["alias"], "id": s["section_id"], "label": label, "text": s["content"], "overview": overview})
+    header = "\n".join(f'Document "{d["name"]}": {data_layer.overview(d["doc_id"])}' for d in selected)
+    total = sum(len(b["text"]) + len(b["label"]) for b in blocks)
+
+    def render(chosen):
+        return header + "\n\n" + "\n\n".join(f"{b['label']}\n{b['text']}" for b in chosen)
+
+    if total <= config.TEXT_FULL_BUDGET_CHARS:
+        return render(blocks), False
+
+    words = [t.lower() for t in terms] + [w.lower() for w in _TOKEN.findall(question) if len(w) >= 4]
+    words = list(dict.fromkeys(words))
+    n = len(blocks)
+    lowered = [(b["label"] + "\n" + b["text"]).lower() for b in blocks]
+    scores = [0.0] * n
+    for word in words:
+        hits = [text.count(word) for text in lowered]
+        df = sum(1 for h in hits if h)
+        if not df:
+            continue
+        idf = math.log(1 + n / df)
+        for i, h in enumerate(hits):
+            if h:
+                scores[i] += idf * (1 + math.log(h)) * (2 if word in blocks[i]["label"].lower() else 1)
+
+    budget = config.TEXT_FULL_BUDGET_CHARS - len(header)
+    chosen_ids = set()
+    for d in selected:
+        first = next((i for i, b in enumerate(blocks) if b["doc"] == d["alias"]), None)
+        if first is not None:
+            limit = config.TEXT_FULL_BUDGET_CHARS // (4 * len(selected))
+            if len(blocks[first]["text"]) > limit:
+                blocks[first] = {**blocks[first], "text": blocks[first]["text"][:limit] + " ..."}
+            chosen_ids.add(first)
+            budget -= len(blocks[first]["text"])
+    for i in sorted(range(n), key=lambda k: -scores[k]):
+        if scores[i] <= 0 or budget <= 200:
+            break
+        if i in chosen_ids:
+            continue
+        if len(blocks[i]["text"]) > budget:
+            # Too long for what's left: keep the part around the first match.
+            text = blocks[i]["text"]
+            hit = min((text.lower().find(w) for w in words if w in text.lower()), default=0)
+            start = max(0, hit - budget // 3)
+            blocks[i] = {**blocks[i], "text": "... " + text[start:start + budget - 8] + " ..."}
+        chosen_ids.add(i)
+        budget -= len(blocks[i]["text"])
+    if len(chosen_ids) <= len(selected):
+        # Nothing matched: give the beginning of the document(s).
+        for i in range(n):
+            if budget <= 0:
+                break
+            if i not in chosen_ids and len(blocks[i]["text"]) <= budget:
+                chosen_ids.add(i)
+                budget -= len(blocks[i]["text"])
+    return render([blocks[i] for i in sorted(chosen_ids)]), True
+
+
+def _guard_language(model, answer: str, language: str) -> str:
+    if len(answer) < 40 or detect_language(answer, previous=language) == language:
+        return answer
+    logger.info("language guard: rewriting reply into %s", language)
+    try:
+        return _ask(model, prompts.REWRITE.format(language=LANGUAGE_NAMES[language]), answer, "off")
+    except llm.ModelError:
+        return answer
 
 
 @app.post("/query")
-def query(question: str, doc_id: str | None = None, chat_id: str | None = None):
-    doc_id = doc_id or _known_doc("chats", chat_id)
-    if not doc_id:
-        raise HTTPException(status_code=404, detail="no document for this chat")
+def query(request: QueryRequest):
+    global _busy
+    with _busy_lock:
+        _busy += 1
+    started = time.monotonic()
     try:
-        schema = schema_summary(doc_id)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail=f"unknown doc_id: {doc_id}")
+        return _query(request, started)
+    finally:
+        with _busy_lock:
+            _busy -= 1
 
-    code_prompt = f"Schema:\n{schema}\n\nQuestion: {question}"
-    code, raw = _ask_for_code(code_prompt)
 
-    if code is None:
-        error = "Your reply did not contain a ```python code block."
-        failed = raw
-    else:
-        sandbox_result = run_generated_code(doc_id, code)
-        error = None if sandbox_result.success else sandbox_result.error
-        failed = code
-
-    if error:
-        retry_prompt = (
-            f"{code_prompt}\n\nYour previous reply:\n{failed}\n\n"
-            f"failed with this error:\n{error}\n\n"
-            f"Fix it and output only the corrected ```python code block."
-        )
-        code, _ = _ask_for_code(retry_prompt)
-        if code is None:
-            raise HTTPException(status_code=502, detail="model did not return a code block, twice")
-        sandbox_result = run_generated_code(doc_id, code)
-
-    if not sandbox_result.success:
-        logger.error("query failed doc_id=%s question=%r error=%s", doc_id, question, sandbox_result.error)
-        raise HTTPException(status_code=502, detail=f"code execution failed: {sandbox_result.error}")
-
-    answer = _call_code_model(
-        ANSWER_SYSTEM_PROMPT,
-        f"Question: {question}\nComputed result (JSON): {_result_text(sandbox_result.result)}",
+def _query(request: QueryRequest, started: float):
+    question = request.question.strip()
+    language = request.language if request.language in ("en", "de") else detect_language(
+        question, previous=_previous_language(request.history)
     )
+    language_name = LANGUAGE_NAMES[language]
+    model = config.MODEL_CHOICES.get(request.model, config.MAIN_MODEL)
+    thinking = (request.thinking or config.THINKING_DEFAULT).lower()
+    history_text = _format_history(request.history)
+    text = _messages(language)
+
+    available, missing = registry.chat_documents(request.chat_id)
+    docs = [
+        {
+            "alias": f"d{i + 1}",
+            "doc_id": e["doc_id"],
+            "name": e["name"],
+            "newest": i == len(available) - 1,
+            "overview": data_layer.overview(e["doc_id"]),
+        }
+        for i, e in enumerate(available)
+    ]
+
+    try:
+        if not docs:
+            route = {"action": "chat", "documents": [], "export": "none", "search_terms": [], "clarify_question": ""}
+            if missing:
+                route = {**route, "action": "missing"}
+        else:
+            route = _route(model, thinking, docs, missing, history_text, question, language_name)
+
+        selected = [d for d in docs if d["alias"] in route["documents"]]
+        export = None
+        answer = None
+        action = route["action"]
+
+        if action == "missing":
+            answer = text["missing_docs"].format(names=", ".join(f'"{m["name"]}"' for m in missing))
+        elif action == "clarify":
+            answer = route["clarify_question"]
+        elif action == "table":
+            outcome = _answer_from_tables(model, thinking, selected, route, question, language_name, history_text)
+            if outcome:
+                answer, export = outcome
+            elif any(data_layer.sections(d["doc_id"]) for d in selected):
+                action = "text"
+            else:
+                answer = text["failed"]
+        if action == "text":
+            passages, partial = _passages(selected, route["search_terms"], question)
+            answer = _ask(model, prompts.TEXT, prompts.text_user(question, language_name, history_text, passages, partial), thinking)
+        elif action == "chat":
+            note = (
+                "Documents in this chat: " + ", ".join(f'"{d["name"]}"' for d in docs)
+                if docs else "No documents are attached in this chat."
+            )
+            answer = _ask(model, prompts.CHAT, prompts.chat_user(question, language_name, history_text, note), thinking, temperature=0.3)
+
+        answer = _guard_language(model, answer or text["failed"], language)
+    except llm.ModelError as e:
+        logger.error("model error: %s", e)
+        return {"answer": text["model_down"], "export": None, "documents": [], "action": "error"}
 
     logger.info(
-        "query doc_id=%s question=%r ok peak_mem=%.0fMB\ncode used:\n%s\nresult: %s",
-        doc_id, question, sandbox_result.peak_memory_mb, code, _result_text(sandbox_result.result)[:2000],
+        "query lang=%s model=%s think=%s action=%s docs=%s export=%s %.1fs question=%r",
+        language, model, thinking, action, [d["name"] for d in selected], route.get("export"),
+        time.monotonic() - started, question,
     )
+    return {"answer": answer, "export": export, "documents": [d["name"] for d in selected], "action": action, "language": language}
 
-    return {"answer": answer, "result": sandbox_result.result, "code": code, "doc_id": doc_id}
+
+# --- downloads, status, health ------------------------------------------------------------------
+
+@app.get("/export/{export_id}")
+def export_file(export_id: str):
+    if not re.fullmatch(r"[0-9a-f]{12}", export_id):
+        raise HTTPException(status_code=404)
+    matches = list(config.EXPORT_DIR.glob(f"{export_id}__*"))
+    if not matches:
+        raise HTTPException(status_code=404)
+    path = matches[0]
+    return FileResponse(path, filename=path.name.split("__", 1)[1])
+
+
+@app.get("/status")
+def status():
+    return {"busy": _busy}
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    installed = llm.installed_models()
+    return {
+        "status": "ok",
+        "models": {key: {"name": name, "installed": name in installed} for key, name in config.MODEL_CHOICES.items()},
+    }

@@ -1,42 +1,49 @@
 """
 title: Document Intelligence
-description: Answers questions about an attached document with exact calculations, using the local pipeline service.
+description: Answers questions about uploaded documents (PDF, Excel, CSV, Word, PowerPoint, images) with exact calculations, using the local pipeline service.
 
 Paste this whole file into Open WebUI: Admin Panel -> Functions -> New
-Function. Only this one file is needed there. The pipeline service
-(pipeline_api.py) runs separately, see SETUP.md.
+Function, with the function ID document_intelligence (SETUP.md step 8).
+Only this one file is needed there. The pipeline service runs separately.
 
-How it works, and why it is written this way:
+What it does:
+
+- It offers TWO entries in the model dropdown: the main model (Qwen4) and
+  the fallback model (Qwen3.8). Both use the same document system; only
+  the model that thinks and writes differs. The labels are settings
+  (valves) of this function.
+- It reads the uploaded files of a message and hands them to the pipeline
+  service, then asks the question. A chat can hold many documents; the
+  service decides which one a question is about, or asks back.
+- The language of each question decides the language of the answer and of
+  the status lines: English question -> English, German -> German.
+- "Thinking" (valve) switches the model's thinking mode: off (fast,
+  default), low or high (slower, more careful).
+- Results the user asks to download (cleaned CSV, Excel extract) are put
+  into Open WebUI's own file storage under the user's account and linked
+  in the answer, so only that user can open them.
+
+Why it is written this way:
 
 - Open WebUI removes `files` and `chat_id` from `body` before a Pipe runs
-  and passes them separately, as `__files__` and `__chat_id__`. That is
-  what this Pipe reads.
+  and passes them separately, as `__files__` and `__chat_id__`.
 - It is an `async def` that returns the finished answer as one string. A
-  sync generator would be iterated directly on Open WebUI's event loop,
-  so its blocking network calls would freeze Open WebUI for every user
-  while one document is being read. Here, the blocking calls run in a
-  worker thread (asyncio.to_thread). Returning a plain string also avoids
-  the async-generator completion problem (open-webui#20196).
-- While it waits, it shows a status line above the answer that updates
-  every few seconds, so a long scan never looks frozen.
-- Open WebUI's own background jobs (chat title, tags, search queries)
-  also arrive here; they get an instant empty reply instead of a
-  calculation.
-- It never uses Open WebUI's or Ollama's native tool-calling. The model
-  picked in the chat is not what answers; the pipeline service calls its
-  own code model directly.
-- Pictures (JPG, PNG, ...) are not passed as files: Open WebUI embeds
-  them in the message as data URLs. They are taken from there.
-- A file already read is never read again: it is recognised by its
-  content (a SHA-256 fingerprint), and the service remembers which
-  document each chat is about, so follow-up questions without a new
-  attachment still work, even after a restart.
+  sync generator would run on Open WebUI's event loop, so its blocking
+  network calls would freeze Open WebUI for every user. Here, blocking
+  calls run in a worker thread (asyncio.to_thread).
+- Open WebUI's own background jobs (chat title, tags) also arrive here;
+  they get an instant reply instead of a model call.
+- Pictures (JPG, PNG, ...) arrive as data URLs inside the message, not as
+  files. They are taken from there.
+- A file already read is never read again: it is recognised by its content
+  (a SHA-256 fingerprint).
 """
 
 import asyncio
 import base64
 import glob
 import hashlib
+import json
 import os
 import re
 import time
@@ -46,51 +53,84 @@ from pydantic import BaseModel, Field
 
 _USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 _ATTACHED_FILES = re.compile(r"<attached_files>.*?</attached_files>\s*", re.DOTALL)
+_DATA_URL = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
+_WORD = re.compile(r"[a-zäöüß]+", re.IGNORECASE)
+
+# A small copy of the pipeline's language check (language.py), used only
+# for the status lines and messages shown by this function.
+_EN = set(
+    "the a an is are what which who how many much where when why please show list give tell me my of on for with "
+    "from to and or not does do did can could would should there this that it you your we all each total sum "
+    "average count number file document table page explain translate mean summarize compare between only by "
+    "per make create export hello hi thanks yes no have has find first last".split()
+)
+_DE = set(
+    "der das den dem des ein eine einen und oder nicht ist sind wie viele welche welcher wer wo wann warum bitte "
+    "zeige gib mir ich sie du wir mit für auf von zu zum zur im aus bei nach über alle insgesamt gesamt summe "
+    "anzahl gibt haben hat kann datei dokument tabelle seite erkläre übersetze bedeutet vergleiche nur pro "
+    "erstelle hallo danke ja nein auch diese erste letzte steht liste".split()
+)
 
 TEXT = {
     "de": {
-        "no_doc": "Bitte laden Sie zuerst ein Dokument hoch (Büroklammer-Symbol im Eingabefeld) und stellen Sie dann Ihre Frage.",
-        "no_question": "Bitte stellen Sie eine Frage zu Ihrem Dokument.",
+        "no_question": "Bitte stellen Sie eine Frage.",
         "reading": "Dokument wird eingelesen: {name}",
-        "thinking": "Antwort wird berechnet",
+        "waiting": "Warte auf die vorherige Frage eines Kollegen ...",
+        "thinking": "Antwort wird erarbeitet",
         "still": "{step} (läuft seit {minutes} Min.)",
         "unreadable": "Die Datei {name} konnte nicht geöffnet werden. Bitte laden Sie sie erneut hoch.",
-        "service_down": "Der Dokumenten-Dienst ist gerade nicht erreichbar. Bitte informieren Sie den Administrator (Hinweis für den Administrator: SETUP.md, Abschnitt 10).",
+        "service_down": "Der Dokumenten-Dienst ist gerade nicht erreichbar. Bitte informieren Sie den Administrator.",
         "failed": "Das hat leider nicht geklappt: {detail}",
+        "download_failed": "(Die Download-Datei konnte nicht bereitgestellt werden.)",
+        "title": "Dokumentenfrage",
     },
     "en": {
-        "no_doc": "Please attach a document first (paperclip icon in the message box), then ask your question.",
-        "no_question": "Please ask a question about your document.",
+        "no_question": "Please ask a question.",
         "reading": "Reading document: {name}",
-        "thinking": "Calculating the answer",
+        "waiting": "Waiting for a colleague's question to finish ...",
+        "thinking": "Working on the answer",
         "still": "{step} (running for {minutes} min)",
         "unreadable": "The file {name} could not be opened. Please upload it again.",
-        "service_down": "The document service is not reachable right now. Please tell the administrator (note for the administrator: SETUP.md, section 10).",
+        "service_down": "The document service is not reachable right now (administrator: see TROUBLESHOOTING.md).",
         "failed": "Sorry, that did not work: {detail}",
+        "download_failed": "(The download file could not be provided.)",
+        "title": "Document question",
     },
 }
 
+_TASK_REPLIES = {
+    "query_generation": '{"queries": []}',
+    "tags_generation": '{"tags": []}',
+    "follow_up_generation": '{"follow_ups": []}',
+    "autocomplete_generation": '{"text": ""}',
+}
 
-class _NoDocument(Exception):
-    pass
+
+def detect_language(text: str, previous: str = "de") -> str:
+    words = [w.lower() for w in _WORD.findall(text or "")]
+    en = sum(1 for w in words if w in _EN)
+    de = sum(1 for w in words if w in _DE)
+    if en > de:
+        return "en"
+    if de > en:
+        return "de"
+    return previous
+
+
+def _text_of(content) -> str:
+    if isinstance(content, list):
+        content = " ".join(
+            part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return str(content or "")
 
 
 def question_from(body: dict) -> str:
-    """The user's actual question, even if Open WebUI wrapped it.
-
-    With "File Context" on, Open WebUI puts its retrieval template and
-    excerpts of the file in front of the question, ending in </context>
-    (older versions: inside <user_query> tags).
-    """
+    """The user's actual question, even if Open WebUI wrapped it in a file
+    context template (when "File Context" is accidentally left on)."""
     messages = body.get("messages") or []
     last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
-    content = (last_user or {}).get("content", "")
-    if isinstance(content, list):
-        content = " ".join(
-            part.get("text", "") for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
-        )
-    content = _ATTACHED_FILES.sub("", str(content))
+    content = _ATTACHED_FILES.sub("", _text_of((last_user or {}).get("content")))
     match = _USER_QUERY.search(content)
     if match:
         content = match.group(1)
@@ -99,15 +139,31 @@ def question_from(body: dict) -> str:
     return content.strip()
 
 
-# Open WebUI also sends its own background jobs (chat title, tags, search
-# queries, follow-up suggestions) to whichever model the chat uses, this
-# Pipe included. Those must never run a calculation.
-_TASK_REPLIES = {
-    "query_generation": '{"queries": []}',
-    "tags_generation": '{"tags": []}',
-    "follow_up_generation": '{"follow_ups": []}',
-}
-_TASK_TITLES = {"de": "Dokumentenfrage", "en": "Document question"}
+def title_source(task_prompt: str) -> str:
+    """For Open WebUI's title job: the user's first message. The job sends
+    its own instructions with the chat inside <chat_history>, one line per
+    message as "USER: ..." / "ASSISTANT: ..."."""
+    history = task_prompt.rsplit("<chat_history>", 1)[-1].split("</chat_history>", 1)[0]
+    match = re.search(r"^USER:\s*(.+)$", history, re.MULTILINE)
+    if match:
+        return match.group(1).strip()
+    return "" if "<chat_history>" in task_prompt or task_prompt.lstrip().startswith("###") else task_prompt
+
+
+def history_from(body: dict, limit: int = 8) -> list[dict]:
+    """Earlier messages of the chat (without the current question)."""
+    messages = [m for m in (body.get("messages") or []) if m.get("role") in ("user", "assistant")]
+    if messages and messages[-1].get("role") == "user":
+        messages = messages[:-1]
+    history = []
+    for m in messages[-limit:]:
+        text = _ATTACHED_FILES.sub("", _text_of(m.get("content")))
+        if "</context>" in text:
+            text = text.rsplit("</context>", 1)[1]
+        text = text.strip()
+        if text:
+            history.append({"role": m["role"], "content": text[:2000]})
+    return history
 
 
 def file_ref(entry: dict) -> dict | None:
@@ -123,13 +179,10 @@ def file_ref(entry: dict) -> dict | None:
     return {"id": file_id, "name": name, "path": path}
 
 
-_DATA_URL = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
-
-
 def inline_images(body: dict, files: list | None) -> list[tuple[str, bytes]]:
-    """Pictures attached in the chat. Open WebUI does not pass a JPG or PNG
-    as a file: it embeds it in the user's message as a data URL (and may
-    list it in `__files__` as type "image" with that same URL)."""
+    """Pictures attached in the chat. Open WebUI embeds a JPG or PNG in the
+    user's message as a data URL (and may list it in `__files__` as type
+    "image" with that same URL)."""
     urls: list[str] = []
     messages = body.get("messages") or []
     last_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
@@ -162,11 +215,9 @@ def read_file(ref: dict) -> bytes | None:
     if path and os.path.isfile(path):
         with open(path, "rb") as handle:
             return handle.read()
-
     directories = [
         os.environ.get("UPLOAD_DIR", ""),
         os.path.join(os.environ.get("DATA_DIR", ""), "uploads") if os.environ.get("DATA_DIR") else "",
-        "/app/backend/data/uploads",
     ]
     try:
         import open_webui
@@ -174,7 +225,6 @@ def read_file(ref: dict) -> bytes | None:
         directories.append(os.path.join(os.path.dirname(open_webui.__file__), "data", "uploads"))
     except ImportError:
         pass
-
     for directory in directories:
         if directory and os.path.isdir(directory):
             matches = glob.glob(os.path.join(directory, f"*{ref['id']}*"))
@@ -188,25 +238,43 @@ def _detail(error: requests.RequestException) -> str:
     response = getattr(error, "response", None)
     if response is not None:
         try:
-            return str(response.json().get("detail", response.text))
+            data = response.json()
+            return str(data.get("message") or data.get("detail") or response.text)
         except ValueError:
             return response.text[:300]
     return str(error)
 
 
+class _IngestRefused(Exception):
+    pass
+
+
 class Pipe:
     class Valves(BaseModel):
-        API_BASE: str = Field(
-            default="http://localhost:8080",
-            description="Address of the pipeline service. If Open WebUI runs in Docker: http://host.docker.internal:8080",
+        API_BASE: str = Field(default="http://127.0.0.1:8080", description="Address of the pipeline service")
+        WEBUI_BASE: str = Field(
+            default="http://127.0.0.1:3000",
+            description="Address of this Open WebUI, used to store download files for the user",
         )
-        LANGUAGE: str = Field(default="de", description="Language of the status messages: de or en")
+        THINKING: str = Field(
+            default="off",
+            description="Thinking mode of the model: off (fast), low or high (slower, more careful)",
+        )
+        MAIN_LABEL: str = Field(default="Dokumente (Qwen4)", description="Name of the main entry in the model list")
+        FALLBACK_LABEL: str = Field(default="Dokumente (Qwen3.8)", description="Name of the second entry in the model list")
+        SHOW_FALLBACK: bool = Field(default=True, description="Show the second model in the model list")
         INGEST_TIMEOUT_SECONDS: int = Field(default=3600, description="Longest wait for reading one document")
         QUERY_TIMEOUT_SECONDS: int = Field(default=1800, description="Longest wait for one answer")
-        STATUS_EVERY_SECONDS: int = Field(default=15, description="How often the status line updates")
+        STATUS_EVERY_SECONDS: int = Field(default=10, description="How often the status line updates")
 
     def __init__(self):
         self.valves = self.Valves()
+
+    def pipes(self):
+        entries = [{"id": "main", "name": self.valves.MAIN_LABEL}]
+        if self.valves.SHOW_FALLBACK:
+            entries.append({"id": "fallback", "name": self.valves.FALLBACK_LABEL})
+        return entries
 
     async def pipe(
         self,
@@ -216,19 +284,24 @@ class Pipe:
         __chat_id__: str = None,
         __event_emitter__=None,
         __task__: str = None,
+        __request__=None,
     ) -> str:
+        question = question_from(body)
+        history = history_from(body)
+        previous = next((detect_language(m["content"]) for m in reversed(history) if m["role"] == "user"), "de")
+        language = detect_language(question, previous)
+        text = TEXT[language]
+
         if __task__:
             if str(__task__) == "title_generation":
-                title = _TASK_TITLES.get(self.valves.LANGUAGE, _TASK_TITLES["de"])
-                return '{"title": "%s"}' % title
+                words = " ".join(title_source(question).split()[:6]) or text["title"]
+                return json.dumps({"title": words[:60]}, ensure_ascii=False)
             return _TASK_REPLIES.get(str(__task__), "")
 
-        text = TEXT.get(self.valves.LANGUAGE, TEXT["de"])
-        question = question_from(body)
-        if not question:
-            return text["no_question"]
-
-        doc_id = None
+        model_key = "fallback" if str(body.get("model", "")).endswith(".fallback") else "main"
+        # Without a chat (API calls, some temporary chats) documents are kept per user.
+        chat_key = __chat_id__ or f"user-{(__user__ or {}).get('id', 'unknown')}"
+        notes: list[str] = []
         try:
             attachments: list[tuple[str, bytes]] = []
             for entry in __files__ or []:
@@ -237,30 +310,44 @@ class Pipe:
                     continue
                 data = await asyncio.to_thread(read_file, ref)
                 if data is None:
-                    return text["unreadable"].format(name=ref["name"])
+                    notes.append(text["unreadable"].format(name=ref["name"]))
+                    continue
                 attachments.append((ref["name"], data))
             attachments.extend(inline_images(body, __files__))
 
             seen: set[str] = set()
             for name, data in attachments:
-                # The content itself identifies a document: the same file
-                # attached again, or listed twice by Open WebUI, is read once.
                 source_id = hashlib.sha256(data).hexdigest()
                 if source_id in seen:
                     continue
                 seen.add(source_id)
                 step = text["reading"].format(name=name)
                 await self._status(__event_emitter__, step)
-                result = await self._wait(
-                    __event_emitter__, text, step, self._ingest, name, data, source_id, __chat_id__,
-                )
-                doc_id = result["doc_id"]
+                try:
+                    result = await self._wait(
+                        __event_emitter__, text, step, self._ingest, name, data, source_id, chat_key, language
+                    )
+                except _IngestRefused as refused:
+                    notes.append(str(refused))
+                    continue
+                notes.extend(result.get("warnings_text") or [])
 
-            step = text["thinking"]
+            if not question:
+                return "\n\n".join(notes + [text["no_question"]])
+
+            busy = await asyncio.to_thread(self._busy)
+            step = text["waiting"] if busy else text["thinking"]
             await self._status(__event_emitter__, step)
-            return await self._wait(__event_emitter__, text, step, self._query, question, doc_id, __chat_id__)
-        except _NoDocument:
-            return text["no_doc"]
+            reply = await self._wait(
+                __event_emitter__, text, text["thinking"], self._query,
+                question, chat_key, history, model_key, language,
+            )
+            answer = reply.get("answer", "")
+            export = reply.get("export")
+            if export:
+                link = await asyncio.to_thread(self._publish_export, export, __request__)
+                answer += f"\n\n📎 [{export['name']}]({link})" if link else f"\n\n{text['download_failed']}"
+            return "\n\n".join(notes + [answer]) if notes else answer
         except requests.ConnectionError:
             return text["service_down"]
         except requests.RequestException as error:
@@ -286,28 +373,62 @@ class Pipe:
             return
         await emitter({"type": "status", "data": {"description": description, "done": done, "hidden": done}})
 
-    def _ingest(self, name: str, data: bytes, source_id: str, chat_id: str | None) -> dict:
+    def _ingest(self, name, data, source_id, chat_id, language) -> dict:
         response = requests.post(
             f"{self.valves.API_BASE}/ingest",
             files={"file": (name, data)},
-            data={"source_id": source_id, "chat_id": chat_id or ""},
+            data={"source_id": source_id, "chat_id": chat_id or "", "language": language},
             timeout=self.valves.INGEST_TIMEOUT_SECONDS,
+        )
+        if response.status_code == 422:
+            raise _IngestRefused(response.json().get("message", name))
+        response.raise_for_status()
+        return response.json()
+
+    def _busy(self) -> bool:
+        try:
+            return requests.get(f"{self.valves.API_BASE}/status", timeout=5).json().get("busy", 0) > 0
+        except (requests.RequestException, ValueError):
+            return False
+
+    def _query(self, question, chat_id, history, model_key, language) -> dict:
+        response = requests.post(
+            f"{self.valves.API_BASE}/query",
+            json={
+                "question": question,
+                "chat_id": chat_id,
+                "history": history,
+                "model": model_key,
+                "thinking": self.valves.THINKING,
+                "language": language,
+            },
+            timeout=self.valves.QUERY_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
         return response.json()
 
-    def _query(self, question: str, doc_id: str | None, chat_id: str | None) -> str:
-        params = {"question": question}
-        if doc_id:
-            params["doc_id"] = doc_id
-        if chat_id:
-            params["chat_id"] = chat_id
-        response = requests.post(
-            f"{self.valves.API_BASE}/query",
-            params=params,
-            timeout=self.valves.QUERY_TIMEOUT_SECONDS,
-        )
-        if response.status_code == 404:
-            raise _NoDocument()
-        response.raise_for_status()
-        return response.json()["answer"]
+    def _publish_export(self, export: dict, request) -> str | None:
+        """Copy a generated file into Open WebUI's file storage, owned by the
+        user who asked, and return a link only that user (and admins) can open."""
+        try:
+            token = None
+            if request is not None:
+                token = request.cookies.get("token")
+                auth = request.headers.get("authorization", "")
+                if not token and auth.lower().startswith("bearer "):
+                    token = auth[7:]
+            if not token:
+                return None
+            data = requests.get(f"{self.valves.API_BASE}/export/{export['id']}", timeout=120)
+            data.raise_for_status()
+            uploaded = requests.post(
+                f"{self.valves.WEBUI_BASE}/api/v1/files/",
+                params={"process": "false"},
+                headers={"Authorization": f"Bearer {token}"},
+                files={"file": (export["name"], data.content)},
+                timeout=120,
+            )
+            uploaded.raise_for_status()
+            return f"/api/v1/files/{uploaded.json()['id']}/content?attachment=true"
+        except (requests.RequestException, KeyError, ValueError):
+            return None
