@@ -1,6 +1,6 @@
 [project]
 name = "docintel-pipeline"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local document intelligence pipeline: upload a document, get calculated answers."
 requires-python = ">=3.11"
 dependencies = [

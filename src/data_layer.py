@@ -17,6 +17,10 @@ What one document's database holds:
   _document            file name, type, page count, warnings
   _glossary            German column names and headings with their English
                        meaning (made once at upload, used in English answers)
+  _profiles            one line per column describing its values (numbers,
+                       text, mixed, outliers ...), and notes about a whole
+                       table (column_name ''). Documents read before this
+                       existed simply don't have it.
 
 This is deliberately not a vector store. Top-k chunk retrieval can
 silently omit rows, which breaks counts and sums. Tables are loaded in
@@ -28,6 +32,7 @@ scoring, so the pipeline always knows which pages an answer came from.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import duckdb
@@ -39,13 +44,16 @@ SAMPLE_ROWS = 3
 MAX_CELL_CHARS = 40
 MAX_TABLES_IN_SCHEMA = 40
 
+logger = logging.getLogger("pipeline")
+
 OFFLINE_DUCKDB_CONFIG = {
     "autoinstall_known_extensions": False,
     "autoload_known_extensions": False,
 }
 
 DUCKDB_DIR = config.DUCKDB_DIR
-INTERNAL_TABLES = {"_tables", "_document", "_glossary", "document_sections"}
+INTERNAL_TABLES = {"_tables", "_document", "_glossary", "_profiles", "document_sections"}
+TEXT_ROUTE_SAMPLE_ROWS = 10
 
 
 def db_path(doc_id: str) -> Path:
@@ -65,15 +73,25 @@ def load_into_duckdb(doc_id: str, result: IngestResult, glossary: dict[str, str]
     con = _connect(doc_id, read_only=False)
     try:
         con.execute("CREATE TABLE _tables (table_name TEXT, location TEXT, heading TEXT, row_count BIGINT)")
+        con.execute("CREATE TABLE _profiles (table_name TEXT, column_name TEXT, profile TEXT)")
         for name, df in result.tables.items():
-            con.register("tmp_df", df)
-            con.execute(f'CREATE TABLE "{name}" AS SELECT * FROM tmp_df')
-            con.unregister("tmp_df")
+            try:
+                _store_table(con, name, df)
+            except Exception:
+                # Last resort: every cell as text. The data is all there, the
+                # model just has to convert numbers itself.
+                logger.exception("table %s stored as text only", name)
+                _store_table(con, name, df.astype(object).where(df.notna(), None).map(
+                    lambda v: None if v is None else str(v)))
             info = result.table_info.get(name, {})
             con.execute(
                 "INSERT INTO _tables VALUES (?, ?, ?, ?)",
                 [name, info.get("where", ""), info.get("heading", ""), len(df)],
             )
+            rows = [[name, str(c), str(p)] for c, p in (info.get("profiles") or {}).items()]
+            rows += [[name, "", str(note)] for note in info.get("table_notes") or []]
+            if rows:
+                con.executemany("INSERT INTO _profiles VALUES (?, ?, ?)", rows)
 
         con.execute(
             "CREATE TABLE document_sections (section_id INTEGER, page_from INTEGER, page_to INTEGER, "
@@ -101,6 +119,33 @@ def load_into_duckdb(doc_id: str, result: IngestResult, glossary: dict[str, str]
     finally:
         con.close()
     return path
+
+
+def _store_table(con, name: str, df) -> None:
+    con.register("tmp_df", df)
+    try:
+        con.execute(f'DROP TABLE IF EXISTS "{name}"')
+        con.execute(f'CREATE TABLE "{name}" AS SELECT * FROM tmp_df')
+    finally:
+        con.unregister("tmp_df")
+
+
+def _profiles(con) -> dict[str, dict]:
+    """{table: {column: profile, '': [table notes]}}; empty for documents
+    read before profiles existed."""
+    exists = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '_profiles'"
+    ).fetchone()[0]
+    if not exists:
+        return {}
+    found: dict[str, dict] = {}
+    for table, column, profile in con.execute("SELECT table_name, column_name, profile FROM _profiles").fetchall():
+        entry = found.setdefault(table, {"": []})
+        if column:
+            entry[column] = profile
+        else:
+            entry[""].append(profile)
+    return found
 
 
 def document_info(doc_id: str) -> dict:
@@ -148,25 +193,33 @@ def _short(value) -> str:
     return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."
 
 
-def schema_summary(doc_id: str, alias: str) -> str:
+def schema_summary(doc_id: str, alias: str, sample_rows: int = SAMPLE_ROWS, with_text: bool = True) -> str:
     """The ONLY view of a document's tables that reaches the model: names,
-    columns, types, row counts and a few sample rows. Tables are named
-    `<alias>.<table>` because several documents can be open at once."""
+    columns with a one-line profile of their values, row counts and a few
+    sample rows. Tables are named `<alias>.<table>` because several
+    documents can be open at once."""
     con = _connect(doc_id)
     try:
         info = {r[0]: r for r in con.execute("SELECT table_name, location, heading, row_count FROM _tables").fetchall()}
+        profiles = _profiles(con)
         parts: list[str] = []
         for n, (name, location, heading, row_count) in enumerate(info.values()):
             if n >= MAX_TABLES_IN_SCHEMA:
                 parts.append(f"(and {len(info) - n} more tables: " + ", ".join(list(info)[n:]) + ")")
                 break
             columns = con.execute(f'DESCRIBE "{name}"').fetchall()
-            sample = con.execute(f'SELECT * FROM "{name}" LIMIT {SAMPLE_ROWS}').fetchall()
-            col_text = ", ".join(f'"{c[0]}" {c[1]}' for c in columns)
+            sample = con.execute(f'SELECT * FROM "{name}" LIMIT {int(sample_rows)}').fetchall()
+            described = profiles.get(name, {})
+            if len(described) > 1:
+                col_text = "".join(
+                    f'\n    "{c[0]}" {c[1]}' + (f": {described[c[0]]}" if described.get(c[0]) else "") for c in columns
+                )
+            else:
+                col_text = " " + ", ".join(f'"{c[0]}" {c[1]}' for c in columns)
             sample_text = "\n".join("    " + " | ".join(_short(v) for v in row) for row in sample)
             where = f", {location}" if location else ""
             title = f', heading "{heading}"' if heading else ""
-            notes = []
+            notes = list(described.get("", []))
             names = [c[0] for c in columns]
             if "is_total_row" in names:
                 notes.append("is_total_row = TRUE marks Summe/Gesamt lines: exclude them when you add up rows")
@@ -175,10 +228,10 @@ def schema_summary(doc_id: str, alias: str) -> str:
             note_text = ("\n  note: " + "; ".join(notes)) if notes else ""
             parts.append(
                 f"TABLE {alias}.\"{name}\" ({row_count} rows{where}{title})\n"
-                f"  columns: {col_text}{note_text}\n  first rows:\n{sample_text}"
+                f"  columns:{col_text}{note_text}\n  first rows:\n{sample_text}"
             )
         count = con.execute("SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM document_sections").fetchone()
-        if count[0]:
+        if count[0] and with_text:
             parts.append(
                 f"TABLE {alias}.document_sections ({count[0]} text sections, {count[1]} characters): "
                 f"section_id, page_from, page_to, heading, content. The document's running text; "
@@ -206,6 +259,15 @@ def overview(doc_id: str) -> str:
         )
         more = f" and {len(tables) - 12} more" if len(tables) > 12 else ""
         lines.append(f"tables: {shown}{more}")
+        con = _connect(doc_id)
+        try:
+            for t in tables[:6]:
+                names = [c[0] for c in con.execute(f'DESCRIBE "{t["name"]}"').fetchall()
+                         if c[0] not in ("source_page", "is_total_row")]
+                extra = f" and {len(names) - 15} more" if len(names) > 15 else ""
+                lines.append(f"columns of {t['name']}: " + ", ".join(names[:15]) + extra)
+        finally:
+            con.close()
     secs = sections(doc_id)
     if secs:
         headings = []

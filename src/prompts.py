@@ -133,6 +133,19 @@ comparisons between documents. Example:
       result = con.sql('SELECT "Lager", SUM("Menge") AS total FROM d1."Bestand" WHERE NOT is_total_row GROUP BY 1').df()
   Only bring the small, final result into pandas.
 - Numbers are already real numbers (German formats like 1.234,56 were converted). Never parse them.
+- Every column has a short profile after its type. Read it, files are often messy:
+  - OUTLIERS: a few values that don't fit their column (a serial number typed into a quantity \
+column). Leave them out of sums, averages, min and max with the condition given in the profile, \
+and put what you left out into the result, e.g. {"sum_Menge": 618, "left_out": "1 value with 15 \
+digits (row 72)"}.
+  - "<name>_text" columns hold the cells of <name> that were not numbers (notes like "n.v.", \
+long serial numbers). They are not counted in <name>; mention them only when they matter.
+  - MIXED columns are text holding numbers and other text side by side. To calculate with them \
+use TRY_CAST("col" AS DOUBLE) (NULL for the text) and say how many cells were skipped.
+  - DATES written as text: convert with strptime in the order the profile names before comparing, \
+sorting or computing durations.
+  - Duplicate rows (named in a table note): count them normally, but say so when the question is \
+about distinct items.
 - If a table has `is_total_row`, its TRUE rows are Summe/Gesamt lines: exclude them when adding \
 up, counting or listing items (WHERE NOT is_total_row). Use them only when asked for the total \
 printed in the document, or to check a document's total against the sum of its rows.
@@ -189,6 +202,8 @@ values. German answers get no brackets.
 - Lists of rows: a markdown table, at most 30 rows. If the result says only part of the rows is \
 shown, say how many there are in total.
 - If a download file was made, say so in one sentence (the link is added below your answer).
+- If the result says values were left out (left_out, skipped), say so in one short sentence: how \
+many, why, and where (row) when the result gives it.
 - If the result is empty, says not_in_data, or looks wrong, say plainly that the documents don't \
 contain this, instead of guessing.
 - End with one short line that says how it was calculated, starting with "Calculated from:" in \
@@ -223,6 +238,11 @@ exactly in quotation marks. In English answers, follow each German quote with it
 - Summaries: a few clear bullet points, most important first, with page numbers.
 - "What is this document?": say what kind of document(s) it is, who it is from and to, the date, \
 and what it is about. If the PDF contains several documents, list them with their pages.
+- Tables (spreadsheets, CSV files) are given with their columns, a profile of each column's \
+values and the first rows. To summarize or describe them: what the table is about, its columns \
+and what they hold, how many rows, and the problems the profiles name (outliers, mixed columns, \
+duplicates, columns without a heading). Never add up or count from the first rows shown: they \
+are a sample. For exact totals, say the user can ask for them directly.
 - If the answer is not in the passages, say so plainly. If only some parts of a long document \
 were searched (you are told when), say that it wasn't found in the parts searched and suggest \
 asking with other words.

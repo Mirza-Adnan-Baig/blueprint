@@ -59,9 +59,17 @@ import registry
 from execution_sandbox import run_generated_code
 from language import LANGUAGE_NAMES, detect_language
 from smart_router import IngestError, ingest_file, warm_converter
+from table_check import notice_text
 
 MAX_RESULT_CHARS = 20000
 HISTORY_CHARS_PER_MESSAGE = 800
+MAX_NOTICES_SHOWN = 4
+
+# Files that could not be read, per chat. Open WebUI sends every file of a
+# chat again with each new message; a file that failed is reported once,
+# not under every answer. Kept in memory on purpose: after an update and
+# restart, a file is tried again (the update may have fixed it).
+_failed: dict[tuple[str, str], str] = {}
 
 _ingest_lock = threading.Lock()
 _busy_lock = threading.Lock()
@@ -172,6 +180,18 @@ def _warnings_text(warnings: list[str], language: str, name: str) -> list[str]:
     return shown
 
 
+def _notices_text(notices: list[dict], language: str, name: str) -> list[str]:
+    """What the table checks found, for the user, at most a few lines."""
+    lines = [t for t in (notice_text(n, language, name) for n in notices) if t]
+    if len(lines) > MAX_NOTICES_SHOWN:
+        rest = len(lines) - MAX_NOTICES_SHOWN
+        lines = lines[:MAX_NOTICES_SHOWN] + [
+            f"({rest} more notes about {name}; ask about the file to hear them.)" if language == "en"
+            else f"({rest} weitere Hinweise zu {name}; fragen Sie nach der Datei, um sie zu hören.)"
+        ]
+    return lines
+
+
 def _build_glossary(result) -> dict[str, str]:
     """English meanings of the document's German column names and headings,
     made once at upload so English answers can explain them consistently."""
@@ -204,6 +224,13 @@ def ingest(
     name = file.filename or "upload"
     language = language if language in ("en", "de") else "de"
 
+    failed_key = (source_id or "", chat_id or "")
+    if source_id and failed_key in _failed:
+        # Already reported in this chat: stay quiet this time.
+        available, _ = registry.chat_documents(chat_id)
+        return {"doc_id": None, "cached": True, "failed": True, "warnings": [], "warnings_text": [],
+                "documents": [d["name"] for d in available]}
+
     known = registry.known_source(source_id)
     if not known:
         with _ingest_lock:
@@ -225,11 +252,15 @@ def ingest(
                     data_layer.db_path(doc_id).unlink(missing_ok=True)
                     logger.warning("ingest refused %s: %s %s", name, e.code, e.detail)
                     message = _messages(language).get(e.code, _messages(language)["broken"])
+                    if source_id:
+                        _failed[failed_key] = name
                     return JSONResponse(status_code=422, content={"message": message.format(name=name, detail=e.detail)})
                 except Exception:
                     logger.exception("ingest failed for %s", name)
                     dest.unlink(missing_ok=True)
                     data_layer.db_path(doc_id).unlink(missing_ok=True)
+                    if source_id:
+                        _failed[failed_key] = name
                     return JSONResponse(status_code=422, content={"message": _messages(language)["broken"].format(name=name, detail="")})
                 registry.remember(source_id, chat_id, doc_id, name, result.source_type)
                 logger.info(
@@ -239,13 +270,26 @@ def ingest(
                 )
                 available, _ = registry.chat_documents(chat_id)
                 warnings = result.metadata.get("warnings", [])
+                shown = _warnings_text(warnings, language, name) + _notices_text(
+                    result.metadata.get("notices") or [], language, name)
                 return {"doc_id": doc_id, "cached": False, "warnings": warnings,
-                        "warnings_text": _warnings_text(warnings, language, name),
+                        "warnings_text": shown,
                         "documents": [d["name"] for d in available]}
 
+    already, _ = registry.chat_documents(chat_id)
+    new_here = all(d["doc_id"] != known for d in already)
     registry.remember(source_id, chat_id, known, name)
     available, _ = registry.chat_documents(chat_id)
-    return {"doc_id": known, "cached": True, "warnings": [], "warnings_text": [], "documents": [d["name"] for d in available]}
+    shown: list[str] = []
+    if new_here:
+        # Read before (in another chat): this chat hasn't heard the notes yet.
+        try:
+            meta = data_layer.document_info(known)
+            warnings = [w for w in meta.get("warnings", []) if isinstance(w, str)]
+            shown = _warnings_text(warnings, language, name) + _notices_text(meta.get("notices") or [], language, name)
+        except Exception:
+            logger.exception("notes of %s could not be repeated", name)
+    return {"doc_id": known, "cached": True, "warnings": [], "warnings_text": shown, "documents": [d["name"] for d in available]}
 
 
 # --- questions ----------------------------------------------------------------------------------
@@ -362,6 +406,13 @@ def _passages(selected, terms: list[str], question: str) -> tuple[str, bool]:
             label = f'[{d["name"]}{pages}]' + (f' {s["heading"]}' if s["heading"] else "")
             blocks.append({"doc": d["alias"], "id": s["section_id"], "label": label, "text": s["content"], "overview": overview})
     header = "\n".join(f'Document "{d["name"]}": {data_layer.overview(d["doc_id"])}' for d in selected)
+    # Spreadsheets and CSV files are mostly tables: a summary or "what is
+    # in this file" needs to see them (columns, what their values look
+    # like, the first rows), not only the few loose text lines around them.
+    for d in selected:
+        if data_layer.table_list(d["doc_id"]):
+            header += f'\n\nTables of "{d["name"]}":\n' + data_layer.schema_summary(
+                d["doc_id"], d["alias"], sample_rows=data_layer.TEXT_ROUTE_SAMPLE_ROWS, with_text=False)
     total = sum(len(b["text"]) + len(b["label"]) for b in blocks)
 
     def render(chosen):

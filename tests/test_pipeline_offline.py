@@ -211,7 +211,7 @@ def test_article_numbers_stay_text(tmp_path):
 
 def test_blank_and_duplicate_headers_do_not_crash():
     df = pd.DataFrame([["A", "1", "x", "5"], ["B", "2", "y", "6"]], columns=[None, "Menge", None, "Menge"])
-    assert list(smart_router._clean_table(df).columns) == ["column_1", "Menge", "column_3", "Menge_2"]
+    assert list(smart_router._clean_table(df)[0].columns) == ["column_1", "Menge", "column_3", "Menge_2"]
 
 
 # --- Files that can't be read get a clear reason ------------------------------------
@@ -439,6 +439,7 @@ def api(tmp_path, isolated_db, monkeypatch):
     monkeypatch.setattr(pipeline_api.llm, "chat", model)
     monkeypatch.setattr(pipeline_api.llm, "warm", lambda m: None)
     monkeypatch.setattr(pipeline_api, "warm_converter", lambda: None)
+    monkeypatch.setattr(pipeline_api, "_failed", {})
     with TestClient(pipeline_api.app) as client:
         client.model = model
         yield client

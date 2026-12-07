@@ -68,7 +68,7 @@ cd ~/blueprint && bash scripts/setup_mac.sh             # apply changed settings
 uv sync
 uv run pytest -q
 ```
-About 70 offline tests, no model or Open WebUI needed. Code layout and
+About 100 offline tests, no model or Open WebUI needed. Code layout and
 design decisions: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---

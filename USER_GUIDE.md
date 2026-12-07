@@ -136,6 +136,17 @@ Check the "Calculated from" line, then ask again more precisely (which
 column, which rows). If it's still wrong, tell the administrator the file
 and the question.
 
+**After uploading, it says a value "doesn't fit the rest of the column".**
+The file has something in the wrong place, for example a serial number in
+the quantity column (the note names the row). Nothing in your file is
+changed; calculations leave that value out and say so. Correct the cell in
+the original file and attach it again if it should count.
+
+**Can I upload a messy file?**
+Yes. Notes between numbers ("n.v.", "-"), empty rows, several tables on one
+sheet, columns without a heading: all of it is read. Anything that could
+make a total wrong is pointed out when you upload.
+
 **Can it read handwriting?**
 Neat handwriting sometimes, but don't rely on it.
 

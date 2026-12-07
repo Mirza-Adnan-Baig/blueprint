@@ -50,7 +50,8 @@ import pandas as pd
 import pymupdf
 
 import config
-from german import convert_dataframe_numbers, looks_like_identifier
+from german import looks_like_identifier, to_numeric_german_aware
+from table_check import cell_text, digit_count, is_long_number, notice_summary, profile_table, storable
 
 logger = logging.getLogger("pipeline")
 
@@ -129,9 +130,23 @@ def ingest_file(path: str | Path) -> IngestResult:
 
     result.metadata.setdefault("file_name", path.name)
     result.metadata.setdefault("warnings", [])
+    _collect_notices(result)
     if not result.tables and not any(s["content"].strip() for s in result.sections):
         raise IngestError("empty", "no text or tables found")
     return result
+
+
+def _collect_notices(result: IngestResult) -> None:
+    """All table notices in one list (each with its table), plus a short
+    English line per notice in the warnings the model sees."""
+    notices = list(result.metadata.get("notices") or [])
+    several = len(result.tables) > 1
+    for name, info in result.table_info.items():
+        for notice in info.get("notices", []):
+            label = f" ({info.get('where') or name})" if several else ""
+            notices.append({**notice, "table": name, "table_label": label})
+    result.metadata["notices"] = notices
+    result.metadata["warnings"] = list(result.metadata.get("warnings") or []) + [notice_summary(n) for n in notices]
 
 
 # --- Tables: shared cleaning ---------------------------------------------------
@@ -185,29 +200,161 @@ def _mark_total_rows(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _clean_table(df: pd.DataFrame) -> pd.DataFrame:
+def _to_numbers(df: pd.DataFrame, col: str) -> tuple[pd.DataFrame, list[dict], list]:
+    """Turn a text column into numbers when nearly every cell is one.
+
+    Cells that aren't numbers ("n.v.", "-", a serial number) are not thrown
+    away: they move to a companion column "<name>_text" in the same row,
+    so sums work on the numbers and nothing from the file is lost. Returns
+    the table, notices about long numbers, and the rows they are in."""
+    series = df[col]
+    if not (pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series)):
+        return df, [], []
+    filled = series[series.map(lambda v: not _blank(v))]
+    if filled.empty or filled.map(lambda v: isinstance(v, (bool, np.bool_))).all():
+        return df, [], []  # nothing to convert, or a yes/no column (stays yes/no, not 1/0)
+    long_cells = series.map(is_long_number)
+    converted = to_numeric_german_aware(series.where(~long_cells))
+    ok = converted[filled.index].notna()
+    # A text column ("Beschreibung") must not be wiped out: only convert
+    # when nearly every filled cell really is a number.
+    if ok.mean() < 0.9:
+        return df, [], []
+    df = df.copy()
+    df[col] = converted
+    leftover = filled.index[~ok.to_numpy()]
+    if len(leftover) == 0:
+        return df, [], []
+    text_col = f"{col}_text"
+    n = 2
+    while text_col in df.columns:
+        text_col = f"{col}_text_{n}"
+        n += 1
+    df.insert(df.columns.get_loc(col) + 1, text_col, pd.Series([None] * len(df), index=df.index, dtype=object))
+    df.loc[leftover, text_col] = [cell_text(v) for v in filled[leftover]]
+    long_rows = [i for i in leftover if long_cells[i]]
+    notices = []
+    if long_rows:
+        notices.append({
+            "kind": "long_number", "column": col, "count": len(long_rows),
+            "digits": max(digit_count(series[i]) for i in long_rows),
+        })
+    return df, notices, long_rows
+
+
+def _clean_table(df: pd.DataFrame, rows: list | None = None) -> tuple[pd.DataFrame, list | None, list[dict]]:
+    """Tidy one table without losing a value. Returns the table, the sheet
+    row number of each of its rows (when known) and notices for the user.
+
+    Every step works on one column and is allowed to fail: a column it
+    can't tidy simply stays as it was. One odd cell must never stop a file."""
     df = df.copy()
     df.columns = _unique_columns(list(df.columns))
+    df.index = list(rows) if rows is not None else list(range(len(df)))
     for col in df.columns:
         if pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col]):
             df[col] = df[col].map(lambda v: np.nan if isinstance(v, str) and not v.strip() else v)
-    df = df.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
-    # Mark "Summe" rows first: the label may sit in a number column, and
-    # number conversion would turn it into an empty cell.
-    df = _mark_total_rows(df)
-    numeric_targets = [
-        c for c in df.columns
-        if c not in ("source_page", "is_total_row") and not _IDENTIFIER_NAME.search(str(c)) and not looks_like_identifier(df[c])
-    ]
-    df = convert_dataframe_numbers(df, columns=numeric_targets)
+    df = df.dropna(how="all")
+    df = df[[c for c in df.columns if c == "source_page" or df[c].notna().any()]]
+    if df.empty:
+        return df.reset_index(drop=True), [] if rows is not None else None, []
+    # Numbers longer than 15 digits (serial and SIM numbers) become text
+    # first, digit for digit: as numbers they would lose their last digits.
     for col in df.columns:
-        if _IDENTIFIER_NAME.search(str(col)) and pd.api.types.is_numeric_dtype(df[col]) and col != "is_total_row":
-            # Excel stored the article number as a number: show it as text
-            # without ".0", it is never summed.
-            df[col] = df[col].map(lambda v: v if pd.isna(v) else (str(int(v)) if float(v).is_integer() else str(v)))
-        elif pd.api.types.is_float_dtype(df[col]) and df[col].dropna().map(float.is_integer).all() and df[col].notna().any():
-            df[col] = df[col].astype("Int64")
-    return df
+        if col == "source_page":
+            continue
+        try:
+            if df[col].map(is_long_number).any():
+                df[col] = df[col].map(lambda v: cell_text(v) if is_long_number(v) else v).astype(object)
+        except Exception as e:
+            logger.warning("long number check skipped for column %r: %s", col, e)
+    # Mark "Summe" rows first: the label may sit in a number column, and
+    # number conversion would move it out of that column.
+    try:
+        df = _mark_total_rows(df)
+    except Exception as e:
+        logger.warning("total row check skipped: %s", e)
+
+    notices: list[dict] = []
+    for col in [c for c in df.columns if c not in ("source_page", "is_total_row")]:
+        try:
+            if _IDENTIFIER_NAME.search(str(col)) or looks_like_identifier(df[col]):
+                continue
+            df, found, long_rows = _to_numbers(df, col)
+            for notice in found:
+                notice["where"] = _where_text(df, long_rows, rows is not None)
+            notices += found
+        except Exception as e:
+            logger.warning("number conversion skipped for column %r: %s", col, e)
+
+    for col in df.columns:
+        if col in ("source_page", "is_total_row"):
+            continue
+        try:
+            if _IDENTIFIER_NAME.search(str(col)):
+                # Excel stored the article number as a number: show it as text
+                # without ".0", it is never summed.
+                if df[col].map(lambda v: not _blank(v) and not isinstance(v, str)).any():
+                    df[col] = df[col].map(lambda v: None if _blank(v) else cell_text(v)).astype(object)
+            elif pd.api.types.is_float_dtype(df[col]) and df[col].notna().any():
+                values = df[col].dropna()
+                if np.isfinite(values).all() and values.abs().max() < 2**53 and values.map(float.is_integer).all():
+                    df[col] = df[col].astype("Int64")
+        except Exception as e:
+            logger.warning("number tidying skipped for column %r: %s", col, e)
+
+    df = storable(df)
+    kept_rows = list(df.index) if rows is not None else None
+    return df.reset_index(drop=True), kept_rows, notices
+
+
+def _where_text(df: pd.DataFrame, index: list, has_rows: bool) -> str:
+    if not index:
+        return ""
+    if has_rows:
+        shown = ", ".join(str(r) for r in index[:3])
+        more = f" and {len(index) - 3} more" if len(index) > 3 else ""
+        return f"{'row' if len(index) == 1 else 'rows'} {shown}{more}"
+    if "source_page" in df.columns:
+        pages = sorted({int(df.loc[i, "source_page"]) for i in index if pd.notna(df.loc[i, "source_page"])})[:3]
+        return f"{'page' if len(pages) == 1 else 'pages'} {', '.join(str(p) for p in pages)}" if pages else ""
+    return ""
+
+
+def _raw_table(df: pd.DataFrame, rows: list | None) -> tuple[pd.DataFrame, list | None]:
+    """The last resort when tidying fails: every cell as text, exactly as in
+    the file, only empty rows and columns removed."""
+    df = df.copy()
+    df.columns = _unique_columns(list(df.columns))
+    df.index = list(rows) if rows is not None else list(range(len(df)))
+    df = df.map(lambda v: None if _blank(v) else cell_text(v))
+    df = df.dropna(how="all")
+    df = df[[c for c in df.columns if df[c].notna().any()]]
+    kept = list(df.index) if rows is not None else None
+    return df.reset_index(drop=True), kept
+
+
+def _checked_table(df: pd.DataFrame, rows: list | None, where: str) -> tuple[pd.DataFrame, dict]:
+    """Tidy a table, describe its columns, collect the notices. Never raises
+    for a table's content: worst case the table is kept as plain text."""
+    try:
+        clean, kept, notices = _clean_table(df, rows)
+    except Exception as e:
+        logger.exception("table in %s could not be tidied, kept as text", where)
+        clean, kept = _raw_table(df, rows)
+        notices = [{"kind": "raw_table", "detail": f"{type(e).__name__}: {e}"}]
+    try:
+        profiles, table_notes, found = profile_table(clean, kept)
+    except Exception:
+        logger.exception("table in %s could not be described", where)
+        profiles, table_notes, found = {}, [], []
+    seen = {(n.get("kind"), n.get("column")) for n in notices}
+    notices += [n for n in found if (n.get("kind"), n.get("column")) not in seen]
+    # A column computed from others (a formula column) repeats their odd
+    # values: one notice about the source column is enough.
+    derived = {n["column"] for n in notices if n.get("kind") == "unnamed" and n.get("relation")}
+    notices = [n for n in notices if not (n.get("kind") in ("outlier", "long_number") and n.get("column") in derived)]
+    return clean, {"profiles": profiles, "table_notes": table_notes, "notices": notices}
 
 
 # --- Spreadsheets and CSV: finding the tables inside a sheet ------------------
@@ -220,17 +367,19 @@ def _is_header_row(row: list) -> bool:
     return len(texts) / len(filled) >= 0.6
 
 
-def _grid_blocks(grid: list[list]) -> list[list[list]]:
-    """Split a sheet into blocks of rows separated by empty rows."""
-    blocks: list[list[list]] = []
-    current: list[list] = []
-    for row in grid:
+def _grid_blocks(grid: list[list]) -> list[list[tuple[int, list]]]:
+    """Split a sheet into blocks of rows separated by empty rows. Each row
+    keeps its row number in the sheet (1 = first row), so notices can say
+    where to look."""
+    blocks: list[list[tuple[int, list]]] = []
+    current: list[tuple[int, list]] = []
+    for number, row in enumerate(grid, start=1):
         if all(_blank(v) for v in row):
             if current:
                 blocks.append(current)
                 current = []
         else:
-            current.append(row)
+            current.append((number, row))
     if current:
         blocks.append(current)
     return blocks
@@ -248,7 +397,9 @@ def _tables_from_grid(grid: list[list], base_name: str, where: str) -> tuple[lis
     notes: list[str] = []
     pending_title: list[str] = []
 
-    for block in _grid_blocks(grid):
+    for numbered in _grid_blocks(grid):
+        numbers = [n for n, _ in numbered]
+        block = [r for _, r in numbered]
         width = max(len(r) for r in block)
         block = [list(r) + [None] * (width - len(r)) for r in block]
         keep_cols = [c for c in range(width) if any(not _blank(r[c]) for r in block)]
@@ -259,21 +410,24 @@ def _tables_from_grid(grid: list[list], base_name: str, where: str) -> tuple[lis
         if header_at is None:
             multi = [r for r in block if sum(not _blank(v) for v in r) >= 2]
             if len(multi) < 2:
-                lines = [" ".join(str(v) for v in r if not _blank(v)) for r in block]
+                lines = [" ".join(cell_text(v) for v in r if not _blank(v)) for r in block]
                 notes.extend(lines)
                 pending_title = lines[-2:]
                 continue
-            header, body = [None] * len(block[0]), block
+            header, body, rows = [None] * len(block[0]), block, numbers
         else:
-            header, body = block[header_at], block[header_at + 1:]
+            header, body, rows = block[header_at], block[header_at + 1:], numbers[header_at + 1:]
 
-        title_lines = [" ".join(str(v) for v in r if not _blank(v)) for r in title_rows] or pending_title
+        title_lines = [" ".join(cell_text(v) for v in r if not _blank(v)) for r in title_rows] or pending_title
         pending_title = []
-        df = _clean_table(pd.DataFrame(body, columns=_unique_columns(header)).infer_objects())
+        # No type guessing here (pandas would turn a column holding a 20-digit
+        # serial number into rounded decimals): _clean_table decides per column.
+        raw = pd.DataFrame(body, columns=_unique_columns(header), dtype=object)
+        df, info = _checked_table(raw, rows, where)
         if df.empty:
             continue
         name = base_name if not tables else f"{base_name}_{len(tables) + 1}"
-        info = {"where": where, "heading": " / ".join(t for t in title_lines if t)[:200]}
+        info.update({"where": where, "heading": " / ".join(t for t in title_lines if t)[:200]})
         tables.append((name, df, info))
     return tables, notes
 
@@ -298,9 +452,16 @@ def _ingest_spreadsheet(path: Path) -> IngestResult:
 
     result = IngestResult(source_type="spreadsheet")
     used: set[str] = set()
+    skipped: list[dict] = []
     for sheet_name, raw in sheets.items():
-        grid = raw.where(pd.notna(raw), None).values.tolist()
-        found, notes = _tables_from_grid(grid, _safe_name(sheet_name), f'sheet "{sheet_name}"')
+        # One sheet that can't be read must not cost the others.
+        try:
+            grid = raw.astype(object).where(pd.notna(raw), None).values.tolist()
+            found, notes = _tables_from_grid(grid, _safe_name(sheet_name), f'sheet "{sheet_name}"')
+        except Exception:
+            logger.exception("sheet %r of %s could not be read", sheet_name, path.name)
+            skipped.append({"kind": "skipped_sheet", "sheet": str(sheet_name)})
+            continue
         for name, df, info in found:
             unique = name
             n = 2
@@ -314,7 +475,9 @@ def _ingest_spreadsheet(path: Path) -> IngestResult:
             result.sections.append(
                 {"page_from": None, "page_to": None, "heading": f"sheet {sheet_name}", "content": "\n".join(notes)}
             )
-    result.metadata = {"file_name": path.name, "sheet_count": len(sheets), "warnings": []}
+    if skipped and len(skipped) == len(sheets):
+        raise IngestError("broken", "no sheet could be read")
+    result.metadata = {"file_name": path.name, "sheet_count": len(sheets), "warnings": [], "notices": skipped}
     return result
 
 
@@ -516,15 +679,16 @@ def _merge_page_tables(found: list[dict]) -> list[tuple[pd.DataFrame, dict]]:
         if not data:
             continue
         df = pd.DataFrame(data, columns=_unique_columns(group["header"]) + ["source_page"])
-        df = _clean_table(df)
-        if df.empty or len(df.columns) <= 1:
-            continue
         pages = (
             f"page {group['first_page']}"
             if group["first_page"] == group["last_page"]
             else f"pages {group['first_page']}-{group['last_page']}"
         )
-        tables.append((df, {"where": pages, "heading": group["heading"][:200]}))
+        df, info = _checked_table(df, None, pages)
+        if df.empty or len(df.columns) <= 1:
+            continue
+        info.update({"where": pages, "heading": group["heading"][:200]})
+        tables.append((df, info))
     return tables
 
 

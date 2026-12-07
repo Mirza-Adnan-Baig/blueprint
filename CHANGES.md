@@ -6,6 +6,33 @@ two-model setup (qwen2.5) was replaced in 0.4.0.
 
 ---
 
+## 0.4.1 (December 2026): messy spreadsheets
+
+Found with a real hand-kept inventory sheet, fixed for any file.
+
+- **A file can no longer fail because of one cell.** A 20-digit serial
+  number in a quantity column made the whole Excel file "damaged". Now
+  every tidying step works per column and may fail alone; a table that
+  can't be tidied is kept as text; one bad sheet doesn't cost the others.
+- **No value is lost.** Numbers longer than 15 digits stay text. Cells in
+  a number column that aren't numbers move to `<column>_text` in the same
+  row instead of being dropped. Yes/no columns stay yes/no.
+- **The model sees how messy a table is**: a one-line profile per column
+  (numbers, text, mixed, range, common values, dates typed as text,
+  outliers with the condition to leave them out of sums), duplicate rows,
+  and formula columns without a heading.
+- **Notes at upload**, once and in the user's language, when something
+  would make an answer wrong ("1 value with 20 digits in row 256 doesn't
+  fit the column"). Clean files get none.
+- **"What's in this file?" and summaries of spreadsheets** now see the
+  table (columns, profiles, first ten rows), not only the title lines.
+- **An unreadable file is reported once per chat**, not under every answer.
+
+Checked with: 104 offline tests (33 new, with made-up messy sheets) and the
+real inventory sheet that showed the problem.
+
+---
+
 ## 0.4.0 (December 2026): new models, new document reader, new docs
 
 **Models**

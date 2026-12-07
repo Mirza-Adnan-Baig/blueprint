@@ -77,11 +77,33 @@ Open WebUI's licence allows the custom logo for up to 50 users.
    - Every table is cleaned: German numbers converted, identifier columns
      (article numbers, postcodes, IBAN) kept as text, totals rows flagged
      in an `is_total_row` column.
+   - **Messy files** (`table_check.py`): no value is changed or lost.
+     Numbers with more than 15 digits (serial and SIM card numbers) stay
+     text. Cells in a number column that aren't numbers ("n.v.", a serial
+     number) move to a companion column `<name>_text` in the same row.
+     Every step works per column and may fail on its own; a table that
+     can't be tidied at all is kept as plain text, and one unreadable
+     sheet doesn't cost the others. A cell can't stop a file.
+   - Every column gets a one-line **profile** for the model: numbers or
+     text or mixed, range, common values, dates typed as text, and
+     **outliers** (a value 100,000 times larger than most of its column,
+     like a serial number in a quantity column) with the exact condition
+     to leave them out of sums. Duplicate rows and columns without a
+     heading (often formula columns; the formula is recognised when it's
+     A minus B, plus or times) are noted too.
+   - The findings that would make an answer wrong are shown to the user
+     once, at upload, with the sheet row to look at. Clean files get no
+     notes.
    - Refusals with a clear message: password, old formats, too big, empty.
+     A file that fails is reported once per chat, not under every answer
+     (Open WebUI sends all of a chat's files with each message).
 3. **Storing** (`data_layer.py`): one DuckDB file per document with the
-   tables, the text sections (`document_sections` with pages), document
-   facts, and a **glossary** of German terms with English meanings, made
-   once at upload by the model.
+   tables, the column profiles (`_profiles`), the text sections
+   (`document_sections` with pages), document facts, and a **glossary**
+   of German terms with English meanings, made once at upload by the
+   model. Text questions about a spreadsheet ("what's in this file",
+   "summarize it") also get its tables: columns, profiles and the first
+   ten rows.
 4. **Routing** (`/query`): the language is decided **in code** from the
    question (`language.py`), never by the model. The router prompt sees
    the chat's documents as `d1`, `d2`, ... (newest marked) and the
@@ -136,6 +158,7 @@ src/
   config.py             all settings, read from .env
   language.py           German or English, decided in code
   smart_router.py       reading every file type ("file doctor")
+  table_check.py        messy tables: long numbers, column profiles, notices
   german.py             German number parsing
   data_layer.py         DuckDB storage, schema summaries for prompts
   registry.py           which documents belong to which chat
