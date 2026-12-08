@@ -171,6 +171,12 @@ from its cache).
 
 The logo folder is outside the project, so it never goes to GitHub.
 
+### Message times
+The same script makes the time of every chat message always visible
+(Open WebUI shows it only while the mouse is over a message). It writes
+one rule into Open WebUI's `custom.css`; the setup script puts it back
+after updates. `--restore` above removes it too.
+
 **License:** Open WebUI's license allows replacing its logo and name for
 deployments with **at most 50 users in any 30-day period** (one person
 who uses it counts once, however often). For about 10 colleagues that's

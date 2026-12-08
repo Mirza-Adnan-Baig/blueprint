@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 *.pyc
@@ -8,6 +10,8 @@ storage/duckdb/*
 !storage/duckdb/.gitkeep
 storage/exports/*
 !storage/exports/.gitkeep
+storage/chat_memory/*
+!storage/chat_memory/.gitkeep
 logs/*
 !logs/.gitkeep
 .DS_Store

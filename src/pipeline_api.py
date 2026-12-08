@@ -53,16 +53,19 @@ from pydantic import BaseModel, Field
 
 import config
 import data_layer
+import export_check
 import llm
 import prompts
+import compaction
 import registry
+from chat_memory import format_history
 from execution_sandbox import run_generated_code
 from language import LANGUAGE_NAMES, detect_language
 from smart_router import IngestError, ingest_file, warm_converter
 from table_check import notice_text
+from tidy import tidy
 
 MAX_RESULT_CHARS = 20000
-HISTORY_CHARS_PER_MESSAGE = 800
 MAX_NOTICES_SHOWN = 4
 
 # Files that could not be read, per chat. Open WebUI sends every file of a
@@ -103,16 +106,19 @@ def _messages(language: str) -> dict:
     return prompts.MESSAGES.get(language, prompts.MESSAGES["de"])
 
 
-def _format_history(history: list[dict]) -> str:
-    lines = []
-    for message in history[-config.HISTORY_MESSAGES:]:
-        role = "User" if message.get("role") == "user" else "Assistant"
-        text = " ".join(str(message.get("content", "")).split())
-        if len(text) > HISTORY_CHARS_PER_MESSAGE:
-            text = text[:HISTORY_CHARS_PER_MESSAGE] + " ..."
-        if text:
-            lines.append(f"{role}: {text}")
-    return "\n".join(lines)
+def _format_history(history: list[dict], budget: int | None = None, summary: dict | None = None) -> str:
+    return format_history(history, budget=budget, summary=summary)
+
+
+# Characters of Chinese, Japanese and Korean script. Qwen models sometimes
+# slip such a word into a German or English answer ("language mixing",
+# named in the model card); an answer with one that the question, the chat
+# and the sources do not contain is rewritten.
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def _foreign_script(answer: str, context: str) -> bool:
+    return any(ch not in context for ch in set(_CJK.findall(answer)))
 
 
 def _previous_language(history: list[dict]) -> str | None:
@@ -145,13 +151,18 @@ def _result_text(result) -> str:
     return text
 
 
-def _ask(model: str, system: str, user: str, thinking: str, json_mode: bool = False, temperature: float = 0.0) -> str:
+def _ask(model: str, system: str, user: str, thinking: str, json_mode: bool = False,
+         profile: str = "exact", max_tokens: int | None = None) -> str:
+    """One model call. profile: "exact" for steps checked by code (routing,
+    table code), "answer" for answers from documents, "chat" for
+    conversation (llm.SAMPLING). max_tokens defaults to the code limit."""
     return llm.chat(
         model,
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         thinking=thinking,
         json_mode=json_mode,
-        temperature=temperature,
+        profile=profile,
+        max_tokens=config.MAX_TOKENS_CODE if max_tokens is None else max_tokens,
     )
 
 
@@ -306,7 +317,7 @@ class QueryRequest(BaseModel):
 def _route(model, thinking, docs, missing, history_text, question, language_name) -> dict:
     user = prompts.router_user(docs, [m["name"] for m in missing], history_text, question, language_name)
     try:
-        reply = _ask(model, prompts.ROUTER, user, thinking, json_mode=True)
+        reply = _ask(model, prompts.ROUTER, user, thinking, json_mode=True, max_tokens=config.MAX_TOKENS_ROUTER)
     except llm.ModelError:
         raise
     route = _parse_json(reply) or {}
@@ -333,7 +344,7 @@ def _route(model, thinking, docs, missing, history_text, question, language_name
     }
 
 
-def _answer_from_tables(model, thinking, selected, route, question, language_name, history_text):
+def _answer_from_tables(model, thinking, selected, route, question, language_name, history_text, chat_id=None):
     """Code -> sandbox -> phrased answer. Returns (answer, export) or None if
     the tables couldn't answer it (the caller then tries the text)."""
     schemas = "\n\n".join(
@@ -345,8 +356,11 @@ def _answer_from_tables(model, thinking, selected, route, question, language_nam
     export_id = export_name = export_path = None
     if route["export"] != "none":
         export_id = uuid.uuid4().hex[:12]
-        stem = re.sub(r"[^\w.-]", "_", Path(selected[0]["name"]).stem)[:60] or "export"
-        export_name = f"{stem}_export.{route['export']}"
+        # Named after the document the data comes from, not the template.
+        template = export_check.template_alias(question, selected)
+        source = next((d for d in selected if d["alias"] != template), selected[0])
+        stem = re.sub(r"[^\w.-]", "_", Path(source["name"]).stem)[:60] or "export"
+        export_name = export_check.next_export_name(chat_id, stem, route["export"])
         export_path = str(config.EXPORT_DIR / f"{export_id}__{export_name}")
 
     documents = {d["alias"]: d["doc_id"] for d in selected}
@@ -377,16 +391,90 @@ def _answer_from_tables(model, thinking, selected, route, question, language_nam
     export = None
     export_note = ""
     if outcome.export and export_path and Path(export_path).exists():
-        export = {"id": export_id, "name": export_name, "rows": outcome.export.get("rows")}
-        export_note = f"\nA download file was made: {export_name} ({outcome.export.get('rows')} rows). It is linked below your reply."
+        made = _checked_export(selected, question, export_path)
+        if made is None:
+            fixed = _fixed_template_export(selected, question, code_prompt, code, system, model, thinking, documents, export_path)
+            if fixed is not None:
+                code, outcome, made = fixed
+        if made is None:
+            Path(export_path).unlink(missing_ok=True)
+            export_note = (
+                "\nNO download file was made: the rows the code produced were copied from the template "
+                "file, not taken from the document with the data. Say this plainly in one or two sentences "
+                "and ask the user to say again which file holds the data and which one is only the layout."
+            )
+        else:
+            export = {"id": export_id, "name": export_name, "rows": outcome.export.get("rows")}
+            export_note = f"\nA download file was made ({outcome.export.get('rows')} rows). It is linked below your reply.{made}"
+        result = outcome.result
     names = ", ".join(f'{d["alias"]} = "{d["name"]}"' for d in selected)
     answer = _ask(
         model, prompts.ANSWER,
         prompts.answer_user(question, language_name, names, code, _result_text(result), glossary_text, export_note),
-        thinking,
+        thinking, profile="answer", max_tokens=config.MAX_TOKENS_ANSWER,
     )
     logger.info("table answer peak_mem=%.0fMB code:\n%s\nresult: %s", outcome.peak_memory_mb, code, _result_text(result)[:2000])
+    try:
+        tables = {d["alias"]: data_layer.table_list(d["doc_id"]) for d in selected}
+        answer = export_check.plain_names(answer, selected, tables)
+    except Exception:
+        logger.exception("internal names could not be replaced")
     return answer, export
+
+
+def _export_sources(selected, export_path) -> tuple[int, dict[str, int]]:
+    frame = export_check.read_export(export_path)
+    documents = {d["alias"]: list(data_layer.table_frames(d["doc_id"]).values()) for d in selected}
+    return len(frame), export_check.row_sources(frame, documents)
+
+
+def _checked_export(selected, question, export_path) -> str | None:
+    """Where the rows of a download file come from, as a note for the
+    answer; None if they were copied from the file the user gave as the
+    template (the file must not go out like that). With one document there
+    is nothing to check."""
+    if len(selected) < 2:
+        return ""
+    try:
+        rows, sources = _export_sources(selected, export_path)
+    except Exception:
+        logger.exception("export rows could not be checked")
+        return ""
+    template = export_check.template_alias(question, selected)
+    logger.info("export rows=%d sources=%s template=%s", rows, sources, template)
+    if export_check.copied_from_template(sources, template, rows):
+        return None
+    names = {d["alias"]: d["name"] for d in selected}
+    found = ", ".join(f'{n} of them in "{names[a]}"' for a, n in sources.items() if n)
+    note = f"\nWhere the {rows} rows of the file come from (checked by code): {found or 'not found in any document'}."
+    if template:
+        note += f' "{names[template]}" was only the layout template.'
+    return note
+
+
+def _fixed_template_export(selected, question, code_prompt, code, system, model, thinking, documents, export_path):
+    """One more try after the rows were copied from the template."""
+    template = export_check.template_alias(question, selected)
+    names = {d["alias"]: d["name"] for d in selected}
+    sources = [a for a in names if a != template]
+    retry = (
+        f"{code_prompt}\n\nYour previous code:\n```python\n{code}\n```\n\nwrote a file whose rows were copied "
+        f'from {template} ("{names.get(template)}"). That file is only the template: take its column names and '
+        f"their order, nothing else. Every row must come from {', '.join(sources)}. Output only the corrected "
+        f"```python code block."
+    )
+    try:
+        new_code = _extract_code(_ask(model, system, retry, thinking))
+    except llm.ModelError:
+        logger.exception("template retry failed")
+        return None
+    if not new_code:
+        return None
+    outcome = run_generated_code(documents, new_code, export_path=export_path)
+    if not outcome.success or not outcome.export or not Path(export_path).exists():
+        return None
+    made = _checked_export(selected, question, export_path)
+    return None if made is None else (new_code, outcome, made)
 
 
 _TOKEN = re.compile(r"[\wäöüß]{3,}", re.IGNORECASE)
@@ -470,14 +558,18 @@ def _passages(selected, terms: list[str], question: str) -> tuple[str, bool]:
     return render([blocks[i] for i in sorted(chosen_ids)]), True
 
 
-def _guard_language(model, answer: str, language: str) -> str:
-    if len(answer) < 40 or detect_language(answer, previous=language) == language:
+def _guard_language(model, answer: str, language: str, context: str = "") -> str:
+    wrong_language = len(answer) >= 40 and detect_language(answer, previous=language) != language
+    foreign = _foreign_script(answer, context)
+    if not wrong_language and not foreign:
         return answer
-    logger.info("language guard: rewriting reply into %s", language)
+    logger.info("language guard: rewriting reply into %s (%s)", language, "other script" if foreign else "language")
     try:
-        return _ask(model, prompts.REWRITE.format(language=LANGUAGE_NAMES[language]), answer, "off")
+        rewritten = _ask(model, prompts.REWRITE.format(language=LANGUAGE_NAMES[language]), answer, "off",
+                         profile="answer", max_tokens=config.MAX_TOKENS_ANSWER)
     except llm.ModelError:
         return answer
+    return rewritten or answer
 
 
 @app.post("/query")
@@ -501,8 +593,11 @@ def _query(request: QueryRequest, started: float):
     language_name = LANGUAGE_NAMES[language]
     model = config.MODEL_CHOICES.get(request.model, config.MAIN_MODEL)
     thinking = (request.thinking or config.THINKING_DEFAULT).lower()
-    history_text = _format_history(request.history)
+    summary = compaction.load(request.chat_id)
+    history_text = _format_history(request.history, budget=config.HISTORY_ROUTER_CHARS, summary=summary)
+    full_history = _format_history(request.history, budget=config.HISTORY_BUDGET_CHARS, summary=summary)
     text = _messages(language)
+    context = question + "\n" + full_history
 
     available, missing = registry.chat_documents(request.chat_id)
     docs = [
@@ -534,7 +629,7 @@ def _query(request: QueryRequest, started: float):
         elif action == "clarify":
             answer = route["clarify_question"]
         elif action == "table":
-            outcome = _answer_from_tables(model, thinking, selected, route, question, language_name, history_text)
+            outcome = _answer_from_tables(model, thinking, selected, route, question, language_name, history_text, request.chat_id)
             if outcome:
                 answer, export = outcome
             elif any(data_layer.sections(d["doc_id"]) for d in selected):
@@ -543,18 +638,25 @@ def _query(request: QueryRequest, started: float):
                 answer = text["failed"]
         if action == "text":
             passages, partial = _passages(selected, route["search_terms"], question)
-            answer = _ask(model, prompts.TEXT, prompts.text_user(question, language_name, history_text, passages, partial), thinking)
+            context += "\n" + passages
+            answer = _ask(model, prompts.TEXT, prompts.text_user(question, language_name, full_history, passages, partial),
+                          thinking, profile="answer", max_tokens=config.MAX_TOKENS_ANSWER)
         elif action == "chat":
             note = (
                 "Documents in this chat: " + ", ".join(f'"{d["name"]}"' for d in docs)
                 if docs else "No documents are attached in this chat."
             )
-            answer = _ask(model, prompts.CHAT, prompts.chat_user(question, language_name, history_text, note), thinking, temperature=0.3)
+            answer = _ask(model, prompts.CHAT, prompts.chat_user(question, language_name, full_history, note),
+                          thinking, profile="chat", max_tokens=config.MAX_TOKENS_ANSWER)
 
-        answer = _guard_language(model, answer or text["failed"], language)
+        if action == "table" and answer and _foreign_script(answer, context):
+            context += "\n" + "\n".join(data_layer.overview(d["doc_id"]) or "" for d in selected)
+        answer = tidy(_guard_language(model, answer or text["failed"], language, context))
     except llm.ModelError as e:
         logger.error("model error: %s", e)
         return {"answer": text["model_down"], "export": None, "documents": [], "action": "error"}
+
+    compaction.maybe_start(request.chat_id, model, request.history, lambda: _busy)
 
     logger.info(
         "query lang=%s model=%s think=%s action=%s docs=%s export=%s %.1fs question=%r",
@@ -579,7 +681,8 @@ def export_file(export_id: str):
 
 @app.get("/status")
 def status():
-    return {"busy": _busy}
+    # busy: questions being answered now; slots: how many Ollama answers at once.
+    return {"busy": _busy, "slots": config.OLLAMA_NUM_PARALLEL}
 
 
 @app.get("/health")

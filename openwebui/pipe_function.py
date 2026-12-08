@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field
 
 _USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 _ATTACHED_FILES = re.compile(r"<attached_files>.*?</attached_files>\s*", re.DOTALL)
+_DETAILS = re.compile(r"\s*<details>.*?</details>\s*", re.DOTALL)
 _DATA_URL = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 _WORD = re.compile(r"[a-zäöüß]+", re.IGNORECASE)
 
@@ -82,6 +83,9 @@ TEXT = {
         "service_down": "Der Dokumenten-Dienst ist gerade nicht erreichbar. Bitte informieren Sie den Administrator.",
         "failed": "Das hat leider nicht geklappt: {detail}",
         "download_failed": "(Die Download-Datei konnte nicht bereitgestellt werden.)",
+        "download": "Download:",
+        "notes_one": "Hinweise zur Datei ({n})",
+        "notes_many": "Hinweise zu den Dateien ({n})",
         "title": "Dokumentenfrage",
     },
     "en": {
@@ -94,6 +98,9 @@ TEXT = {
         "service_down": "The document service is not reachable right now (administrator: see TROUBLESHOOTING.md).",
         "failed": "Sorry, that did not work: {detail}",
         "download_failed": "(The download file could not be provided.)",
+        "download": "Download:",
+        "notes_one": "Notes about the file ({n})",
+        "notes_many": "Notes about the files ({n})",
         "title": "Document question",
     },
 }
@@ -150,20 +157,63 @@ def title_source(task_prompt: str) -> str:
     return "" if "<chat_history>" in task_prompt or task_prompt.lstrip().startswith("###") else task_prompt
 
 
-def history_from(body: dict, limit: int = 8) -> list[dict]:
-    """Earlier messages of the chat (without the current question)."""
+def _clean_history_text(content) -> str:
+    # The folded file notes under earlier answers are not part of the conversation.
+    text = _DETAILS.sub("", _ATTACHED_FILES.sub("", _text_of(content)))
+    if "</context>" in text:
+        text = text.rsplit("</context>", 1)[1]
+    return text.strip()
+
+
+def _match_key(role: str, text: str) -> tuple:
+    return role, " ".join(text.split())[:300]
+
+
+def history_from(body: dict, limit: int = 1000, times: dict | None = None) -> list[dict]:
+    """Earlier messages of the chat (without the current question). The
+    pipeline decides how much of it fits (chat_memory.py); here only the
+    file blocks and notes come off. `times` (from message_times) adds when
+    each message was sent."""
     messages = [m for m in (body.get("messages") or []) if m.get("role") in ("user", "assistant")]
     if messages and messages[-1].get("role") == "user":
         messages = messages[:-1]
     history = []
     for m in messages[-limit:]:
-        text = _ATTACHED_FILES.sub("", _text_of(m.get("content")))
-        if "</context>" in text:
-            text = text.rsplit("</context>", 1)[1]
-        text = text.strip()
+        text = _clean_history_text(m.get("content"))
         if text:
-            history.append({"role": m["role"], "content": text[:2000]})
+            entry = {"role": m["role"], "content": text[:6000]}
+            # Repeated messages ("ja", "ok") take their times in order.
+            stamps = (times or {}).get(_match_key(m["role"], text))
+            stamp = stamps.pop(0) if stamps else None
+            if stamp:
+                entry["time"] = stamp
+            history.append(entry)
     return history
+
+
+async def message_times(chat_id: str | None) -> dict:
+    """When each message of the chat was sent, from Open WebUI's own chat
+    store: {(role, start of text): [unix times, oldest first]}. The messages Open WebUI hands
+    to a Pipe carry no times. Anything going wrong here only means the
+    history has no times."""
+    if not chat_id or chat_id.startswith("local:"):
+        return {}
+    try:
+        from open_webui.models.chats import Chats
+
+        chat = Chats.get_chat_by_id(chat_id)
+        if asyncio.iscoroutine(chat):
+            chat = await chat
+        stored = ((getattr(chat, "chat", None) or {}).get("history") or {}).get("messages") or {}
+        times = {}
+        for message in sorted(stored.values(), key=lambda m: m.get("timestamp") or 0):
+            role, stamp = message.get("role"), message.get("timestamp")
+            text = _clean_history_text(message.get("content"))
+            if role in ("user", "assistant") and stamp and text:
+                times.setdefault(_match_key(role, text), []).append(stamp)
+        return times
+    except Exception:
+        return {}
 
 
 def file_ref(entry: dict) -> dict | None:
@@ -249,6 +299,23 @@ class _IngestRefused(Exception):
     pass
 
 
+def with_notes(answer: str, problems: list[str], notes: list[str], files_with_notes: int, text: dict) -> str:
+    """The reply as the user sees it: files that could not be read on top
+    (they change what the answer can know), then the answer, then the
+    remaining notes about the files folded into a dropdown that Open WebUI
+    shows closed (<details>; the blank lines are needed for its parser)."""
+    parts = problems + [answer]
+    if notes:
+        # "(3 more notes about x ...)" stands for notes that aren't listed.
+        count = sum(
+            int(more.group(1)) if (more := re.match(r"\((\d+) (?:more|weitere)", n)) else 1 for n in notes
+        )
+        title = text["notes_one" if files_with_notes <= 1 else "notes_many"].format(n=count)
+        items = "\n".join("- " + re.sub(r"^(Hinweis|Note):\s*", "", n) for n in notes)
+        parts.append(f"<details>\n<summary>{title}</summary>\n\n{items}\n\n</details>")
+    return "\n\n".join(p for p in parts if p)
+
+
 class Pipe:
     class Valves(BaseModel):
         API_BASE: str = Field(default="http://127.0.0.1:8080", description="Address of the pipeline service")
@@ -287,7 +354,7 @@ class Pipe:
         __request__=None,
     ) -> str:
         question = question_from(body)
-        history = history_from(body)
+        history = history_from(body, times=await message_times(__chat_id__) if not __task__ else None)
         previous = next((detect_language(m["content"]) for m in reversed(history) if m["role"] == "user"), "de")
         language = detect_language(question, previous)
         text = TEXT[language]
@@ -301,7 +368,9 @@ class Pipe:
         model_key = "fallback" if str(body.get("model", "")).endswith(".fallback") else "main"
         # Without a chat (API calls, some temporary chats) documents are kept per user.
         chat_key = __chat_id__ or f"user-{(__user__ or {}).get('id', 'unknown')}"
-        notes: list[str] = []
+        problems: list[str] = []  # files that could not be read: shown above the answer
+        notes: list[str] = []  # everything else about the files: folded under the answer
+        files_with_notes = 0
         try:
             attachments: list[tuple[str, bytes]] = []
             for entry in __files__ or []:
@@ -310,7 +379,7 @@ class Pipe:
                     continue
                 data = await asyncio.to_thread(read_file, ref)
                 if data is None:
-                    notes.append(text["unreadable"].format(name=ref["name"]))
+                    problems.append(text["unreadable"].format(name=ref["name"]))
                     continue
                 attachments.append((ref["name"], data))
             attachments.extend(inline_images(body, __files__))
@@ -328,12 +397,15 @@ class Pipe:
                         __event_emitter__, text, step, self._ingest, name, data, source_id, chat_key, language
                     )
                 except _IngestRefused as refused:
-                    notes.append(str(refused))
+                    problems.append(str(refused))
                     continue
-                notes.extend(result.get("warnings_text") or [])
+                found = result.get("warnings_text") or []
+                notes.extend(found)
+                files_with_notes += bool(found)
 
             if not question:
-                return "\n\n".join(notes + [text["no_question"]])
+                # Nothing to answer, so the notes are the reply: keep them open.
+                return "\n\n".join(problems + notes + [text["no_question"]])
 
             busy = await asyncio.to_thread(self._busy)
             step = text["waiting"] if busy else text["thinking"]
@@ -346,12 +418,13 @@ class Pipe:
             export = reply.get("export")
             if export:
                 link = await asyncio.to_thread(self._publish_export, export, __request__)
-                answer += f"\n\n📎 [{export['name']}]({link})" if link else f"\n\n{text['download_failed']}"
-            return "\n\n".join(notes + [answer]) if notes else answer
+                answer += f"\n\n{text['download']} [{export['name']}]({link})" if link else f"\n\n{text['download_failed']}"
+            return with_notes(answer, problems, notes, files_with_notes, text)
+        # The file notes are only sent once per chat, so keep them with the error.
         except requests.ConnectionError:
-            return text["service_down"]
+            return with_notes(text["service_down"], problems, notes, files_with_notes, text)
         except requests.RequestException as error:
-            return text["failed"].format(detail=_detail(error))
+            return with_notes(text["failed"].format(detail=_detail(error)), problems, notes, files_with_notes, text)
         finally:
             await self._status(__event_emitter__, "", done=True)
 
@@ -387,7 +460,9 @@ class Pipe:
 
     def _busy(self) -> bool:
         try:
-            return requests.get(f"{self.valves.API_BASE}/status", timeout=5).json().get("busy", 0) > 0
+            status = requests.get(f"{self.valves.API_BASE}/status", timeout=5).json()
+            # Only "waiting" when every slot is taken (OLLAMA_NUM_PARALLEL, SETTINGS.md).
+            return status.get("busy", 0) >= status.get("slots", 1)
         except (requests.RequestException, ValueError):
             return False
 

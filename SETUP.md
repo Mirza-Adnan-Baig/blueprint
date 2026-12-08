@@ -308,7 +308,7 @@ If macOS asks whether Terminal may access the Desktop, click **Allow**.
 | Wie viele Stück sind insgesamt auf Lager? | 4.885, answer in German |
 | How many units are in the Hamburg warehouse? | 2,710, answer in English |
 | Welchen Gesamtwert hat der Bestand (Menge mal Einzelpreis)? | 27.582,20 € |
-| Give me the Hamburg rows as an Excel file. | A link with a 📎 under the answer; clicking it downloads the file |
+| Give me the Hamburg rows as an Excel file. | A "Download:" link under the answer; clicking it downloads the file |
 
 4. New chat, attach **both** `rechnung_beispiel.pdf` and
    `vertrag_beispiel.pdf`:

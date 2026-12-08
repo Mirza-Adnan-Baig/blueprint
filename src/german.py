@@ -30,7 +30,15 @@ import pandas as pd
 
 import config
 
-_STRIP = re.compile(r"[\s  €$£%]|EUR|Stk\.?|St\.", re.IGNORECASE)
+# Units and currency only count at the start or the end of a cell. Spaces
+# only count as thousands separators between digit groups of three
+# ("1 234,50"). Anything else left inside means the cell holds more than
+# one value ("2 St. 33,10 €", a quantity and a price): it is NOT a number,
+# and gluing its digits together ("233,10") would invent one.
+_UNIT_END = re.compile(r"\s*(?:€|EUR|Euro|\$|£|%|St\.?|Stk\.?|Stück|Stck\.?)$", re.IGNORECASE)
+_UNIT_START = re.compile(r"^(?:€|EUR|\$|£)\s*", re.IGNORECASE)
+_SIGN_SPACE = re.compile(r"^([+-])\s+(?=\d)")
+_GROUP_SPACE = re.compile("(?<=\\d)[ \u00a0\u202f\u2009](?=\\d{3}(?!\\d))")
 
 _GERMAN_SHAPE = re.compile(r"^-?(\d{1,3}(\.\d{3})+|\d+)(,\d+)?$")
 _US_SHAPE = re.compile(r"^-?(\d{1,3}(,\d{3})+|\d+)(\.\d+)?$")
@@ -42,7 +50,11 @@ _US_EVIDENCE = re.compile(r"\.(?:\d{1,2}|\d{4,})$|,\d{3}\.\d+$|,\d{3},\d{3}")
 
 
 def _clean_text(value: str) -> str:
-    return _STRIP.sub("", value.strip())
+    text = value.strip()
+    for _ in range(2):  # "12,50 € netto" is not a number, "12,50 €" and "EUR 12,50" are
+        text = _UNIT_START.sub("", _UNIT_END.sub("", text)).strip()
+    text = _SIGN_SPACE.sub(r"\1", text)  # "- 12,50" (accounting exports)
+    return _GROUP_SPACE.sub("", text)
 
 
 def detect_number_format(values: pd.Series) -> str:

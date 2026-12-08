@@ -403,9 +403,9 @@ class ScriptedModel:
         self.calls = []
         self.answer_override = None
 
-    def __call__(self, model, messages, thinking="off", json_mode=False, temperature=0.0, timeout=600):
+    def __call__(self, model, messages, thinking="off", json_mode=False, profile="exact", max_tokens=0, timeout=600):
         system, user = messages[0]["content"], messages[-1]["content"]
-        self.calls.append({"system": system, "user": user, "model": model, "thinking": thinking})
+        self.calls.append({"system": system, "user": user, "model": model, "thinking": thinking, "profile": profile, "max_tokens": max_tokens})
         language = (re.search(r"in (English|German) only", user) or [None, "?"])[1]
         if system == prompts.ROUTER:
             return json.dumps(self.route)
@@ -440,6 +440,7 @@ def api(tmp_path, isolated_db, monkeypatch):
     monkeypatch.setattr(pipeline_api.llm, "warm", lambda m: None)
     monkeypatch.setattr(pipeline_api, "warm_converter", lambda: None)
     monkeypatch.setattr(pipeline_api, "_failed", {})
+    monkeypatch.setattr(pipeline_api.config, "MEMORY_DIR", tmp_path)
     with TestClient(pipeline_api.app) as client:
         client.model = model
         yield client
@@ -680,7 +681,8 @@ def test_function_uploads_files_then_asks_with_model_language_and_history(tmp_pa
     ]}
     files = [{"type": "file", "file": {"id": "abc123", "filename": "lager.csv", "path": str(upload)}}]
     answer = asyncio.run(pipe.pipe(body, __files__=files, __chat_id__="chat9"))
-    assert answer == "Note: scan.\n\nThe total is 1."
+    # Answer first; the file note folded into a closed dropdown under it.
+    assert answer == "The total is 1.\n\n<details>\n<summary>Notes about the file (1)</summary>\n\n- scan.\n\n</details>"
     ingest, query = posts
     assert ingest["data"]["chat_id"] == "chat9" and ingest["data"]["language"] == "en"
     assert query["json"]["model"] == "fallback" and query["json"]["thinking"] == "high"
@@ -742,3 +744,21 @@ def test_hourly_cleanup_trims_big_service_logs_only(tmp_path, monkeypatch):
     text = big.read_bytes()
     assert text.startswith(b"[older lines removed") and text.endswith(b"line 499\n") and len(text) < 200
     assert small.read_bytes() == b"short\n" and own.stat().st_size == 5000
+
+
+def test_long_chat_router_gets_short_history_chat_gets_more_and_summary_starts(api, monkeypatch):
+    import pipeline_api
+
+    started = []
+    monkeypatch.setattr(pipeline_api.compaction, "maybe_start", lambda *a: started.append(a))
+    history = []
+    for i in range(40):
+        history += [{"role": "user", "content": f"Frage {i} " + "q" * 300}, {"role": "assistant", "content": f"Antwort {i} " + "a" * 1400}]
+    api.model.route = {"action": "chat", "documents": [], "export": "none", "search_terms": []}
+    _upload(api, "a.csv", "Artikel;Menge\nA;1\n", chat="long")
+    _ask(api, "Was hatte ich ganz am Anfang gefragt?", chat="long", history=history)
+    router, chat = api.model.last(prompts.ROUTER), api.model.last(prompts.CHAT)
+    assert len(router["user"]) < len(chat["user"])
+    assert chat["profile"] == "chat" and router["profile"] == "exact"
+    assert "Frage 0 " in chat["user"]
+    assert started and started[0][0] == "long"

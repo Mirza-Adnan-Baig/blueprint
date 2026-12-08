@@ -12,6 +12,8 @@ What counts as old:
   documents   the pipeline's copies and databases of documents read more
               than --days days ago. A chat that still needs one asks the
               user to upload it again.
+  summaries   notes kept for long chats (compaction.py) of deleted chats
+              and of chats not used for more than --days days.
 
 With --apply it first makes a backup copy of Open WebUI's database (the
 newest 3 backups are kept in ~/open-webui-data/backups), stops Open WebUI
@@ -32,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+import compaction  # noqa: E402
 import config  # noqa: E402
 import registry  # noqa: E402
 from gc_cleanup import remove_document  # noqa: E402
@@ -92,9 +95,12 @@ def backup(db: Path) -> Path:
     return target
 
 
-def apply(db: Path, chat_ids: set[str], files: list, documents: set[str]) -> None:
+def apply(db: Path, chat_ids: set[str], files: list, documents: set[str], cutoff: float = 0) -> None:
     if chat_ids or files:
         clean_openwebui(db, chat_ids, files)
+    compaction.remove(chat_ids)
+    if cutoff:
+        compaction.remove_older_than(cutoff)
     for doc_id in documents:
         remove_document(doc_id)
     registry.prune()
@@ -166,7 +172,7 @@ def main() -> int:
         if answer.strip().lower() != "yes":
             print("Cancelled, nothing was deleted.")
             return 1
-    apply(db, chat_ids, files, documents)
+    apply(db, chat_ids, files, documents, cutoff)
     print("Done.")
     return 0
 

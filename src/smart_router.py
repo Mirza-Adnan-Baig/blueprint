@@ -50,6 +50,7 @@ import pandas as pd
 import pymupdf
 
 import config
+from cell_split import flatten_lines, split_group_line, split_two_values
 from german import looks_like_identifier, to_numeric_german_aware
 from table_check import cell_text, digit_count, is_long_number, notice_summary, profile_table, storable
 
@@ -242,12 +243,18 @@ def _to_numbers(df: pd.DataFrame, col: str) -> tuple[pd.DataFrame, list[dict], l
     return df, notices, long_rows
 
 
-def _clean_table(df: pd.DataFrame, rows: list | None = None) -> tuple[pd.DataFrame, list | None, list[dict]]:
+def _clean_table(
+    df: pd.DataFrame, rows: list | None = None, group_name: str | None = None, flatten: bool = False,
+) -> tuple[pd.DataFrame, list | None, list[dict]]:
     """Tidy one table without losing a value. Returns the table, the sheet
     row number of each of its rows (when known) and notices for the user.
 
     Every step works on one column and is allowed to fail: a column it
-    can't tidy simply stays as it was. One odd cell must never stop a file."""
+    can't tidy simply stays as it was. One odd cell must never stop a file.
+
+    group_name: also split a short group line off the first column (PDF
+    tables, cell_split.py). flatten: join the lines of multi-line cells
+    afterwards (PDF cells keep their line breaks only for these splits)."""
     df = df.copy()
     df.columns = _unique_columns(list(df.columns))
     df.index = list(rows) if rows is not None else list(range(len(df)))
@@ -258,6 +265,22 @@ def _clean_table(df: pd.DataFrame, rows: list | None = None) -> tuple[pd.DataFra
     df = df[[c for c in df.columns if c == "source_page" or df[c].notna().any()]]
     if df.empty:
         return df.reset_index(drop=True), [] if rows is not None else None, []
+    # Two values in one cell ("2 St. 33,10 €") become two columns before any
+    # number is read; a short group line on top of a PDF cell its own column.
+    for col in [c for c in df.columns if c != "source_page"]:
+        try:
+            df = split_two_values(df, col)
+        except Exception as e:
+            logger.warning("two-value check skipped for column %r: %s", col, e)
+    if group_name and len(df.columns):
+        try:
+            df = split_group_line(df, df.columns[0], group_name)
+        except Exception as e:
+            logger.warning("group line check skipped: %s", e)
+    if flatten:
+        for col in df.columns:
+            if pd.api.types.is_object_dtype(df[col]) or pd.api.types.is_string_dtype(df[col]):
+                df[col] = df[col].map(flatten_lines)
     # Numbers longer than 15 digits (serial and SIM numbers) become text
     # first, digit for digit: as numbers they would lose their last digits.
     for col in df.columns:
@@ -334,11 +357,13 @@ def _raw_table(df: pd.DataFrame, rows: list | None) -> tuple[pd.DataFrame, list 
     return df.reset_index(drop=True), kept
 
 
-def _checked_table(df: pd.DataFrame, rows: list | None, where: str) -> tuple[pd.DataFrame, dict]:
+def _checked_table(
+    df: pd.DataFrame, rows: list | None, where: str, group_name: str | None = None, flatten: bool = False,
+) -> tuple[pd.DataFrame, dict]:
     """Tidy a table, describe its columns, collect the notices. Never raises
     for a table's content: worst case the table is kept as plain text."""
     try:
-        clean, kept, notices = _clean_table(df, rows)
+        clean, kept, notices = _clean_table(df, rows, group_name, flatten)
     except Exception as e:
         logger.exception("table in %s could not be tidied, kept as text", where)
         clean, kept = _raw_table(df, rows)
@@ -365,6 +390,39 @@ def _is_header_row(row: list) -> bool:
         return False
     texts = [v for v in filled if isinstance(v, str) and not _NUMBER_LIKE.match(v.strip())]
     return len(texts) / len(filled) >= 0.6
+
+
+def _two_row_header(block: list[list], header_at: int) -> tuple[int, list]:
+    """A group row over the real header row, as Excel reports have it:
+
+        |          |         | Erwartet (merged) | Gezählt (merged) |
+        | Artikel  | EAN     | St.     | €       | St.     | €      |
+
+    The first row only names groups, the second names every column. The
+    second row is the header then; a group name goes in front of its
+    columns' names when they don't already start with it ("Erwartet St.").
+    Returns the row index of the header and its names."""
+    first = block[header_at]
+    if header_at + 2 >= len(block) or not _is_header_row(block[header_at + 1]):
+        return header_at, first
+    second = block[header_at + 1]
+    filled_first = [c for c, v in enumerate(first) if not _blank(v)]
+    filled_second = [c for c, v in enumerate(second) if not _blank(v)]
+    # A group row looks merged: few labels, each followed by a blank cell
+    # (the rest of its merged range). A header row with one empty corner
+    # (",Name,Ort" from pandas) or a text-heavy first data row doesn't.
+    merged_look = all(c + 1 < len(first) and _blank(first[c + 1]) for c in filled_first)
+    if len(filled_second) <= len(filled_first) or len(filled_first) * 2 > len(filled_second) or not merged_look:
+        return header_at, first
+    names = [cell_text(v) if not _blank(v) else None for v in second]
+    span = min((b - a for a, b in zip(filled_first, filled_first[1:])), default=1) or 1
+    for c in filled_first:
+        group = cell_text(first[c]).strip()
+        for column in range(c, min(c + span, len(names))):
+            own = names[column] or ""
+            if not own.lower().startswith(group.lower().rstrip(".")):
+                names[column] = f"{group} {own}".strip()
+    return header_at + 1, names
 
 
 def _grid_blocks(grid: list[list]) -> list[list[tuple[int, list]]]:
@@ -416,7 +474,8 @@ def _tables_from_grid(grid: list[list], base_name: str, where: str) -> tuple[lis
                 continue
             header, body, rows = [None] * len(block[0]), block, numbers
         else:
-            header, body, rows = block[header_at], block[header_at + 1:], numbers[header_at + 1:]
+            header_at, header = _two_row_header(block, header_at)
+            body, rows = block[header_at + 1:], numbers[header_at + 1:]
 
         title_lines = [" ".join(cell_text(v) for v in r if not _blank(v)) for r in title_rows] or pending_title
         pending_title = []
@@ -618,21 +677,137 @@ def _as_png(path: Path) -> Path:
 
 
 def _cell(value) -> str:
-    return "" if value is None else " ".join(str(value).split())
+    """Cell text with tidy spaces. Line breaks inside a cell are kept (they
+    separate "2 St." from "33,10 €"); cell_split.py uses them, then joins."""
+    if value is None:
+        return ""
+    lines = (" ".join(line.split()) for line in str(value).splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def _flat(value: str) -> str:
+    return " ".join(str(value).split())
 
 
 def _looks_like_header(row: list[str]) -> bool:
-    filled = [c for c in row if c]
+    filled = [_flat(c) for c in row if c]
     return bool(filled) and not any(_NUMBER_LIKE.match(c) for c in filled)
 
 
-def _merge_page_tables(found: list[dict]) -> list[tuple[pd.DataFrame, dict]]:
+def _same_header(a: list[str], b: list[str]) -> bool:
+    """The same header, repeated on a new page, allowing for how a page was
+    read: "Artikel." for "Artikel", a stray number glued on, a cell missing."""
+    def norm(text: str) -> str:
+        return re.sub(r"[\s.]+", "", text).lower()
+    if len(a) != len(b):
+        return False
+    pairs = [(norm(x), norm(y)) for x, y in zip(a, b) if norm(x) and norm(y)]
+    if len(pairs) < max(2, 0.6 * len(a)):
+        return False
+    return all(x == y or x.startswith(y) or y.startswith(x) for x, y in pairs)
+
+
+def _usual_columns(rows: list[list[str]]) -> set[int]:
+    """Columns filled in nearly every row so far."""
+    if len(rows) < 3:
+        return set()
+    width = len(rows[0])
+    return {c for c in range(width) if sum(bool(r[c]) for r in rows) >= 0.9 * len(rows)}
+
+
+def _is_piece(row: list[str], previous: list[str], usual: set[int], usual_lines: list[int] | None = None,
+              lists: set[int] | None = None) -> bool:
+    """Is the first row on a new page the rest of the row the page break cut?
+
+    Report generators split a long row across two pages: the top lines stay
+    on the old page, the rest ("Screens - black", the article number, more
+    serial numbers) starts the new one. That piece belongs to the row
+    above. `usual` are the columns nearly every row fills.
+
+    Never a piece: a row with its own value where the row above has a
+    different, complete one in a usual column (two complete rows, a price list whose
+    last row on the page lacks the optional discount). Otherwise a piece:
+      - it fills at most a third of the usual columns, or
+      - the row above lacks usual values and this row has exactly those, or
+      - this row lacks usual values the row above has (the amounts stayed
+        on the old page; the article number may be printed on both).
+    """
+    if not usual or not any(row):
+        return False
+    def complete(c: int) -> bool:
+        # A cell above with its column's usual number of lines is finished.
+        # Fewer lines: cut by the break ("3 St." here, "11,82 €" on the next page).
+        # More: a list (serial numbers) that may go on.
+        expected = usual_lines[c] if usual_lines and c < len(usual_lines) else 1
+        return len(previous[c].split(chr(10))) == expected
+
+    checked = [c for c in usual if c != 0 and c not in (lists or set())]  # a list (serial numbers) may go on
+    if any(row[c] and previous[c] and complete(c) and _flat(row[c]) != _flat(previous[c]) for c in checked):
+        return False
+    if sum(bool(row[c]) for c in usual) <= len(usual) / 3:
+        return True
+    missing_above = [c for c in usual if not previous[c]]
+    if missing_above and all(row[c] for c in missing_above):
+        return True
+    return any(previous[c] and not row[c] for c in usual)
+
+
+_SPILL = re.compile(r"^_?\d{4,14}_?$")
+
+
+def _usual_lines(rows: list[list[str]]) -> list[int]:
+    """How many lines a cell of each column usually has (the median)."""
+    if not rows:
+        return []
+    counts = []
+    for c in range(len(rows[0])):
+        lines = sorted(len(r[c].split("\n")) for r in rows if c < len(r) and r[c])
+        counts.append(lines[len(lines) // 2] if lines else 1)
+    return counts
+
+
+def _list_columns(rows: list[list[str]], usual_lines: list[int]) -> set[int]:
+    """Columns that hold lists: in at least 1 row of 10, a cell has more
+    lines than the column usually has (serial numbers, several IMEIs)."""
+    out = set()
+    for c, usual in enumerate(usual_lines):
+        longer = sum(1 for r in rows if c < len(r) and r[c] and len(r[c].split(chr(10))) > usual)
+        if rows and longer >= 0.1 * len(rows):
+            out.add(c)
+    return out
+
+
+def _join_piece(previous: list[str], piece: list[str], following: list[str] | None,
+                usual_lines: list[int] | None = None) -> None:
+    """Add a cut-off piece to the row above (in place). A value printed on
+    both pages (the article number again) is kept once.
+
+    A barcode text that spilled into the next row ("63178" above "55642")
+    goes back as well, but only when it is clearly extra: a number-only
+    line that the row above already has, in a cell with more lines than
+    that column usually has. "Zubehör" or "1 St." starting the next row are
+    that row's own values, even when the row above has them too."""
+    for c, value in enumerate(piece):
+        if not value or _flat(value) == _flat(previous[c]):
+            continue
+        previous[c] = f"{previous[c]}\n{value}" if previous[c] else value
+    if following is None:
+        return
+    for c, value in enumerate(following):
+        lines = value.split("\n")
+        usual = usual_lines[c] if usual_lines and c < len(usual_lines) else 1
+        if len(lines) > max(usual, 1) and _SPILL.match(lines[0]) and lines[0] in previous[c].split("\n"):
+            following[c] = "\n".join(lines[1:])
+
+
+def _merge_page_tables(found: list[dict], group_name: str | None = None) -> list[tuple[pd.DataFrame, dict]]:
     """Join tables that continue across pages.
 
     `found` holds dicts with page, index_on_page, rows (header row first if
     the table has one) and heading, in document order. The first table on a
     page continues the previous table when that table ended on the previous
-    page and both have the same number of columns.
+    page and both have the same number of columns. A header repeated on the
+    new page is dropped, and a row the page break cut in two is joined again.
     """
     groups: list[dict] = []
     for item in found:
@@ -650,18 +825,24 @@ def _merge_page_tables(found: list[dict]) -> list[tuple[pd.DataFrame, dict]]:
             and page_no == last["last_page"] + 1
             and width == len(last["header"])
         )
-        if continues and rows[0] == last["header"]:
+        flat_first = [_flat(c) for c in rows[0]]
+        if continues and (flat_first == last["header"] or (any(last["header"]) and _same_header(flat_first, last["header"]))):
             rows = rows[1:]  # header repeated on the new page
         elif continues and _looks_like_header(rows[0]) and any(last["header"]):
             continues = False  # a different table that happens to be as wide
 
         if continues:
+            body = [r for _, r in last["rows"]]
+            lines = _usual_lines(body)
+            if rows and body and _is_piece(rows[0], body[-1], _usual_columns(body), lines, _list_columns(body, lines)):
+                _join_piece(body[-1], rows[0], rows[1] if len(rows) > 1 else None, _usual_lines(body))
+                rows = rows[1:]
             last["rows"].extend((page_no, r) for r in rows)
             last["last_page"] = page_no
             continue
 
         if _looks_like_header(rows[0]):
-            header, body = rows[0], rows[1:]
+            header, body = flat_first, rows[1:]
         else:
             header, body = [""] * width, rows
         groups.append({
@@ -684,12 +865,103 @@ def _merge_page_tables(found: list[dict]) -> list[tuple[pd.DataFrame, dict]]:
             if group["first_page"] == group["last_page"]
             else f"pages {group['first_page']}-{group['last_page']}"
         )
-        df, info = _checked_table(df, None, pages)
+        df, info = _checked_table(df, None, pages, group_name=group_name, flatten=True)
         if df.empty or len(df.columns) <= 1:
             continue
         info.update({"where": pages, "heading": group["heading"][:200]})
         tables.append((df, info))
     return tables
+
+
+def _rows_of(table) -> list[list[str]]:
+    rows = [[c or "" for c in r] for r in table.extract()]
+    if table.header is not None and table.header.external and table.header.names:
+        rows.insert(0, [n or "" for n in table.header.names])
+    return [r for r in rows if any(c.strip() for c in r)]
+
+
+def _ruled_rows(page, table) -> list[list[str]] | None:
+    """One ruled table's rows, or None if it isn't a usable table.
+
+    Reports often draw only the lines between rows. PyMuPDF then sees one
+    wide cell per row; the header row still shows where the columns are, so
+    the table is read again with those column edges."""
+    rows = _rows_of(table)
+    if len(rows) < 2 or not 2 <= table.col_count <= 30:
+        return None
+    body = rows[1:]
+    named = [c for c in rows[0] if c.strip()]
+    one_column = sum(1 for r in body if r[0].strip() and not any(c.strip() for c in r[1:])) >= 0.8 * len(body)
+    if one_column and len(named) >= 3 and table.header is not None and table.header.cells:
+        edges = sorted({round(cell[0], 1) for cell in table.header.cells if cell} | {round(table.bbox[2], 1)})
+        again = page.find_tables(
+            clip=table.bbox, vertical_strategy="explicit", vertical_lines=edges, horizontal_strategy="lines",
+        ).tables
+        if again:
+            rows = _rows_of(again[0])
+    width = len(rows[0])
+    used = sum(1 for c in range(width) if any(r[c].strip() for r in rows[1:]))
+    return rows if used >= 2 else None
+
+
+def _words(rows: list[list]) -> set[str]:
+    return {w for r in rows for c in r for w in str(c or "").lower().split() if len(w) > 1}
+
+
+def _covered_by_ruled(table: dict, ruled: list[dict]) -> bool:
+    """Is this table (from Docling or the text layout) the same table a
+    ruled table on its page already holds? Then the ruled one is kept, it
+    is exact. Other tables on that page (an items table without lines
+    under a ruled address box) stay."""
+    same_page = [t for t in ruled if t["page"] == table["page"]]
+    if not same_page:
+        return False
+    words = _words(table["rows"])
+    if not words:
+        return True
+    ruled_words = set().union(*(_words(t["rows"]) for t in same_page))
+    return len(words & ruled_words) >= 0.6 * len(words)
+
+
+def _heading_above(page, box) -> str:
+    """The short line right above a table ("Differenzliste"), if any."""
+    best, best_bottom = "", -1.0
+    for x0, y0, x1, y1, text, *_ in page.get_text("blocks"):
+        line = _flat(text)
+        if line and len(line) <= 80 and box[1] - 40 <= y1 <= box[1] + 2 and y1 > best_bottom:
+            best, best_bottom = line, y1
+    return best
+
+
+def _ruled_tables(path: Path) -> list[dict]:
+    """Tables drawn with lines in a PDF's own text layer, read by PyMuPDF.
+
+    For printed reports (inventory lists, price lists, statements) this is
+    exact: the text is the file's own, rows follow the drawn lines, and a
+    cell keeps its line breaks. Pages without such tables (scans, layouts
+    without lines) are left to Docling."""
+    found: list[dict] = []
+    try:
+        with pymupdf.open(path) as doc:
+            for page in doc:
+                if len(page.get_text().strip()) < MIN_TEXT_CHARS_PER_PAGE:
+                    continue
+                index = 0
+                for table in page.find_tables().tables:
+                    rows = _ruled_rows(page, table)
+                    if rows is None:
+                        continue
+                    found.append({
+                        "page": page.number + 1,
+                        "index_on_page": index,
+                        "rows": rows,
+                        "heading": _heading_above(page, table.bbox),
+                    })
+                    index += 1
+    except Exception:
+        logger.exception("ruled tables of %s could not be read, using Docling's", path.name)
+        return []
+    return found
 
 
 def _aligned_text_tables(cells: list[dict]) -> list[dict]:
@@ -868,10 +1140,19 @@ def _ingest_with_docling(path: Path) -> IngestResult:
                 "rows": extra["rows"],
                 "heading": page_headings.get(page, ""),
             })
+    # Tables drawn with lines are read from the PDF's own text layer instead:
+    # exact cell borders and line breaks (Docling's layout model can shift
+    # values between rows when cells hold barcodes or several lines).
+    if suffix in PDF_SUFFIXES and scanned_pages < (page_count or 0):
+        ruled = _ruled_tables(path)
+        found_tables = [t for t in found_tables if not _covered_by_ruled(t, ruled)] + ruled
     found_tables.sort(key=lambda t: (t["page"], t["index_on_page"]))
+    all_text = " ".join(s["content"] + " " + s["heading"] for s in sections) + " " + " ".join(
+        t.get("heading", "") for t in found_tables)
+    group_name = "Warengruppe" if "warengruppe" in all_text.lower() else "Gruppe"
 
     result = IngestResult(source_type="office" if suffix in OFFICE_SUFFIXES else "pdf")
-    for n, (df, info) in enumerate(_merge_page_tables(found_tables), 1):
+    for n, (df, info) in enumerate(_merge_page_tables(found_tables, group_name), 1):
         name = f"table{n}"
         result.tables[name] = df
         result.table_info[name] = info

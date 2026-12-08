@@ -188,6 +188,17 @@ def table_list(doc_id: str) -> list[dict]:
     return [{"name": r[0], "where": r[1], "heading": r[2], "rows": r[3]} for r in rows]
 
 
+def table_frames(doc_id: str, max_rows: int = 5000) -> dict[str, "pd.DataFrame"]:
+    """The document's tables as DataFrames (at most `max_rows` rows each),
+    for checks done by code, never for the model."""
+    con = _connect(doc_id)
+    try:
+        names = [r[0] for r in con.execute("SELECT table_name FROM _tables").fetchall()]
+        return {name: con.execute(f'SELECT * FROM "{name}" LIMIT {int(max_rows)}').df() for name in names}
+    finally:
+        con.close()
+
+
 def _short(value) -> str:
     text = "" if value is None else str(value)
     return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."

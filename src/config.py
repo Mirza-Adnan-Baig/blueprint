@@ -42,6 +42,11 @@ MODEL_CHOICES = {"main": MAIN_MODEL, "fallback": FALLBACK_MODEL}
 # only has to hold the question, a short history and the relevant parts.
 NUM_CTX = int(os.environ.get("NUM_CTX", "131072"))
 
+# How many answers Ollama works on at the same time (set for Ollama by the
+# setup script; read here so the status knows when a question has to wait).
+_parallel = os.environ.get("OLLAMA_NUM_PARALLEL", "1").strip()
+OLLAMA_NUM_PARALLEL = max(1, int(_parallel)) if _parallel.isdigit() else 1
+
 # Thinking mode when the Pipe doesn't say otherwise: off, low or high.
 THINKING_DEFAULT = os.environ.get("THINKING_DEFAULT", "off").strip().lower()
 
@@ -51,12 +56,35 @@ THINKING_DEFAULT = os.environ.get("THINKING_DEFAULT", "off").strip().lower()
 # tokens, half of NUM_CTX, leaving room for the answer and the history.
 TEXT_FULL_BUDGET_CHARS = int(os.environ.get("TEXT_FULL_BUDGET_CHARS", "240000"))
 
-# How many earlier chat messages go along with each question.
+# The chat so far goes along with each question (chat_memory.py, about 4
+# characters per token). Answers in conversation and from document text get
+# the most (HISTORY_BUDGET_CHARS, 48000 is about 12000 tokens); choosing the
+# documents and writing table code get a short version
+# (HISTORY_ROUTER_CHARS), because those steps only need to know what the
+# user means, and every token there costs waiting time.
+# The newest HISTORY_MESSAGES messages always go along almost whole.
 HISTORY_MESSAGES = int(os.environ.get("HISTORY_MESSAGES", "6"))
+HISTORY_BUDGET_CHARS = int(os.environ.get("HISTORY_BUDGET_CHARS", "48000"))
+HISTORY_ROUTER_CHARS = int(os.environ.get("HISTORY_ROUTER_CHARS", "12000"))
+
+# Compaction: once a chat is longer than this share of HISTORY_BUDGET_CHARS,
+# its older part is summarised in the background (when no question is
+# waiting) and the summary goes along instead of the old messages. The
+# questions themselves are always listed, with their times.
+COMPACT_AT = float(os.environ.get("COMPACT_AT", "0.75"))
+SUMMARY_MAX_CHARS = int(os.environ.get("SUMMARY_MAX_CHARS", "6000"))
+
+# Longest reply per step, in tokens (num_predict). Thinking gets
+# THINKING_EXTRA_TOKENS more on top. 0 = no limit.
+MAX_TOKENS_ROUTER = int(os.environ.get("MAX_TOKENS_ROUTER", "1024"))
+MAX_TOKENS_CODE = int(os.environ.get("MAX_TOKENS_CODE", "4096"))
+MAX_TOKENS_ANSWER = int(os.environ.get("MAX_TOKENS_ANSWER", "6144"))
+THINKING_EXTRA_TOKENS = int(os.environ.get("THINKING_EXTRA_TOKENS", "16384"))
 
 STORAGE_DIR = _path("STORAGE_DIR", "storage/ingested")
 DUCKDB_DIR = _path("DUCKDB_DIR", "storage/duckdb")
 EXPORT_DIR = _path("EXPORT_DIR", "storage/exports")
+MEMORY_DIR = _path("MEMORY_DIR", "storage/chat_memory")
 LOG_FILE = _path("LOG_FILE", "logs/pipeline.log")
 
 # Upload limits: a clear message instead of an endless wait.
@@ -99,5 +127,5 @@ SMTP_STARTTLS = _bool("SMTP_STARTTLS", "true")
 
 OPENWEBUI_DATA_DIR = _path("OPENWEBUI_DATA_DIR", "~/open-webui-data")
 
-for _d in (STORAGE_DIR, DUCKDB_DIR, EXPORT_DIR, LOG_FILE.parent):
+for _d in (STORAGE_DIR, DUCKDB_DIR, EXPORT_DIR, MEMORY_DIR, LOG_FILE.parent):
     _d.mkdir(parents=True, exist_ok=True)

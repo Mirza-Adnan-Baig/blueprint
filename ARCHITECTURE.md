@@ -65,6 +65,13 @@ Open WebUI's licence allows the custom logo for up to 50 users.
    posts it to `/ingest` with the chat id. The same file in another chat
    isn't read twice (`registry.py` maps file hash → document).
 2. **Reading** (`smart_router.py`, the "file doctor"):
+   - PDF pages with ruled tables in their own text layer (printed
+     reports, inventory and price lists): **PyMuPDF** reads the tables
+     exactly, with line breaks inside cells. When only the lines between
+     rows are drawn, the header cells give the column edges. Rows cut by
+     a page break are joined, a category line on top of a cell becomes a
+     "Warengruppe"/"Gruppe" column, and cells with two values ("2 St.
+     33,10 €") become two columns (`cell_split.py`).
    - PDF, Word, PowerPoint, images: **Docling** 2.156 with the accurate
      TableFormer model, OCR through Apple's Vision framework (`ocrmac`)
      on the Mac. Tables that run over several pages are merged; for
@@ -73,7 +80,8 @@ Open WebUI's licence allows the custom logo for up to 50 users.
      kept for every table and text section.
    - Excel and CSV: pandas, every sheet, several tables per sheet (split
      at empty rows, header row detected, title lines become the table's
-     heading). CSV encoding and separator are detected.
+     heading; a group row over the header row is merged into the names).
+     CSV encoding and separator are detected.
    - Every table is cleaned: German numbers converted, identifier columns
      (article numbers, postcodes, IBAN) kept as text, totals rows flagged
      in an `is_total_row` column.
@@ -92,8 +100,9 @@ Open WebUI's licence allows the custom logo for up to 50 users.
      heading (often formula columns; the formula is recognised when it's
      A minus B, plus or times) are noted too.
    - The findings that would make an answer wrong are shown to the user
-     once, at upload, with the sheet row to look at. Clean files get no
-     notes.
+     once, at upload, with the sheet row to look at, folded into a closed
+     "Hinweise zur Datei" dropdown under the answer. Clean files get no
+     notes. Files that could not be read at all stay visible above it.
    - Refusals with a clear message: password, old formats, too big, empty.
      A file that fails is reported once per chat, not under every answer
      (Open WebUI sends all of a chat's files with each message).
@@ -109,7 +118,11 @@ Open WebUI's licence allows the custom logo for up to 50 users.
    the chat's documents as `d1`, `d2`, ... (newest marked) and the
    history, and returns JSON: `table`, `text`, `chat` or `clarify`, which
    documents, whether a file is wanted, search terms. Documents of the
-   chat that were deleted are reported as missing.
+   chat that were deleted are reported as missing. The history is the
+   whole chat within a budget, with message times (`chat_memory.py`); a
+   long chat's older part is replaced by notes written in the background
+   (`compaction.py`). Choosing and code get a short history, answers a
+   longer one.
 5. **Table answers:** the model writes Python/SQL against the documents'
    schemas. It runs in the **sandbox** (`execution_sandbox.py`): a
    separate process, in-memory DuckDB with the documents attached
@@ -117,7 +130,10 @@ Open WebUI's licence allows the custom logo for up to 50 users.
    and memory limits. One retry with the error message. If the tables
    don't hold the answer, it falls back to the text. An `export`
    DataFrame becomes a CSV (`;`, decimal comma, UTF-8 with BOM, so German
-   Excel opens it correctly) or XLSX.
+   Excel opens it correctly) or XLSX. Its name is chosen by code and
+   numbered per chat. With several documents, code checks which one the
+   rows come from (`export_check.py`); rows copied from a template get
+   one corrected run, then no file.
 6. **Text answers:** the whole text if it fits in the budget, otherwise
    the best-matching sections (keyword scoring with rarity weighting),
    with page numbers for citations.
@@ -160,9 +176,14 @@ src/
   smart_router.py       reading every file type ("file doctor")
   table_check.py        messy tables: long numbers, column profiles, notices
   german.py             German number parsing
+  cell_split.py         two values in one cell, category lines
+  chat_memory.py        how much of the chat goes along, with times
+  compaction.py         notes on long chats, written in the background
+  export_check.py       where download rows come from, export names
+  tidy.py               no long dashes or emojis in answers
   data_layer.py         DuckDB storage, schema summaries for prompts
   registry.py           which documents belong to which chat
-  llm.py                talking to Ollama (thinking, JSON mode)
+  llm.py                talking to Ollama (thinking, JSON mode, sampling per step)
   prompts.py            every prompt and user message
   execution_sandbox.py  running generated code safely
   pipeline_api.py       the service: /ingest /query /export /status /health
@@ -171,7 +192,10 @@ scripts/
   setup_mac.sh          install and configure everything
   check_system.sh       health check after updates
   model_check.py        compare models on the samples
-  apply_branding.py     logo into Open WebUI
+  compare_with_reference.py  reading check against a hand-made Excel
+  parallel_check.py     how many answers at the same time
+  speed_check.py        reading and writing speed, memory sizes
+  apply_branding.py     logo and always-visible times in Open WebUI
   storage_report.py     disk report, weekly warning, email
   cleanup_old.py        delete old chats, files, documents
   gc_cleanup.py         hourly housekeeping
@@ -182,7 +206,7 @@ images/                 the diagram above
 
 ### Tests
 
-`uv run pytest -q` runs about 70 offline tests in about a minute and a
+`uv run pytest -q` runs about 220 offline tests in about a minute and a
 half: no Ollama, no Open WebUI, no internet. A scripted stand-in replaces
 the model, so the tests check reading, numbers, the sandbox, routing,
 language handling, downloads and the Open WebUI function. The real

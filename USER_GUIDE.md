@@ -55,12 +55,31 @@ comes in the language of your question.
 - **Overview:** "Was steht in dem Dokument?", "Summarize this in English."
 - **A file back:** "Gib mir die Tabelle als Excel-Datei", "Export the
   Hamburg rows as CSV", "Clean up the table and give it back as Excel."
-  A link with a 📎 appears under the answer; click it to download.
+  A "Download:" link appears under the answer; click it.
 - **Normal questions** without a document work too, for example help with
   wording an email.
 
 **Follow-up questions** in the same chat don't need the file again. Just
-keep asking.
+keep asking. The assistant sees the whole chat, with the time of every
+message: "Was hatten wir um 10:30 besprochen?" works. Very long chats are
+shortened (old answers first), so for something important from hours ago,
+quote it again.
+
+**A PDF as Excel, laid out like an example file:** attach both and say
+which is which:
+- "Mach aus dem Inventurprotokoll eine Excel-Datei. Nimm
+  Muster_Differenzliste.xlsx nur als Vorlage für die Spalten."
+- "Turn the PDF into Excel, with the columns of my example file."
+
+The rows should come from the PDF, not from the example. The assistant
+checks where the rows of the file come from and says it in the answer,
+with the number of rows; a file copied from the example is not handed
+out. Glance at that line. For the next file: attach it and write "Mach
+das gleiche mit dieser Datei." The new file's data is used, with the same
+example layout.
+
+**A value looks wrong?** Say which one: "Bei Artikel 72616 steht im PDF 2
+Stück, nicht 1." The assistant looks it up again and names the page.
 
 **Several documents in one chat:**
 - Without a name, the assistant uses the **most recently attached**
@@ -80,7 +99,8 @@ Glance at it when the number matters.
 ## Tips
 
 - One topic per chat. Start a new chat for a new document set; it keeps
-  answers clean.
+  answers clean. A new chat starts with an empty memory. A long chat is remembered all day: the
+  assistant keeps notes on its older part and still knows every question asked.
 - Be specific with columns or terms that exist in the document:
   "Summe der Spalte Menge" works better than "how much is there".
 - For important numbers, check the "Calculated from" line or ask "Welche
@@ -128,8 +148,8 @@ check important ones, especially from blurry or skewed pages.
 
 **The answer takes very long.**
 Large scans need time, every page is read. If several people ask at the
-same moment, questions are answered one after another ("waiting" in the
-status line).
+same moment and all answer places are taken, the next question waits its
+turn ("waiting" in the status line).
 
 **The number is wrong.**
 Check the "Calculated from" line, then ask again more precisely (which
@@ -138,7 +158,8 @@ and the question.
 
 **After uploading, it says a value "doesn't fit the rest of the column".**
 The file has something in the wrong place, for example a serial number in
-the quantity column (the note names the row). Nothing in your file is
+the quantity column (the note names the row). Notes like this are under
+the answer, folded into "Hinweise zur Datei"; click it to open. Nothing in your file is
 changed; calculations leave that value out and say so. Correct the cell in
 the original file and attach it again if it should count.
 

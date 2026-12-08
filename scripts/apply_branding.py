@@ -1,9 +1,10 @@
 """
 Puts your own logo into Open WebUI (browser tab icon, login page, splash
-screen, sidebar).
+screen, sidebar), and shows the time of every chat message all the time
+(Open WebUI shows it only while the mouse is over the message).
 
   .venv/bin/python scripts/apply_branding.py              use ~/blueprint-branding/logo.png
-  .venv/bin/python scripts/apply_branding.py --restore    back to Open WebUI's own logo
+  .venv/bin/python scripts/apply_branding.py --restore    back to Open WebUI's own logo and look
 
 You never need to run this by hand: scripts/setup_mac.sh runs it after
 every install or update of Open WebUI. Just put your logo at
@@ -15,6 +16,11 @@ Why it lasts: Open WebUI copies its logo files from its own package folder
 into place on every start. This script replaces them in that package
 folder, so every restart keeps your logo. Only an update replaces the
 package folder, and the setup script re-applies the logo after an update.
+
+The message times: Open WebUI loads static/custom.css on every page and
+ships it empty. One rule there keeps the times visible; the copy and edit
+buttons still appear on hover as before. Like the logo, it is put back
+after every update by the setup script.
 
 Allowed by Open WebUI's license for deployments with at most 50 users in
 any 30-day period (https://docs.openwebui.com/license).
@@ -38,6 +44,44 @@ NAMES = {
     "favicon.png", "favicon-96x96.png", "apple-touch-icon.png", "logo.png", "splash.png", "splash-dark.png",
     "web-app-manifest-192x192.png", "web-app-manifest-512x512.png", "favicon.ico", "favicon.svg",
 }
+
+
+CSS_START = "/* blueprint: message times always visible */"
+CSS_END = "/* blueprint: end */"
+CSS_RULES = "time.hover-reveal { opacity: 1 !important; pointer-events: auto !important; }"
+
+
+def css_files(package: Path) -> list[Path]:
+    folders = (package / "frontend" / "static", package / "static")
+    return [folder / "custom.css" for folder in folders if folder.is_dir()]
+
+
+def _without_block(text: str) -> str:
+    if CSS_START in text and CSS_END in text:
+        before, rest = text.split(CSS_START, 1)
+        text = before.rstrip("\n") + rest.split(CSS_END, 1)[1]
+    return text.strip("\n")
+
+
+def apply_css(package: Path) -> int:
+    """Our rule into Open WebUI's custom.css, once, next to anything else in it."""
+    changed = 0
+    for target in css_files(package):
+        current = target.read_text(encoding="utf-8") if target.exists() else ""
+        kept = _without_block(current)
+        ours = f"{CSS_START}\n{CSS_RULES}\n{CSS_END}\n"
+        wanted = f"{kept}\n\n{ours}" if kept else ours
+        if wanted != current:
+            target.write_text(wanted, encoding="utf-8")
+            changed += 1
+    return changed
+
+
+def remove_css(package: Path) -> None:
+    for target in css_files(package):
+        if target.exists():
+            kept = _without_block(target.read_text(encoding="utf-8"))
+            target.write_text(kept + "\n" if kept else "", encoding="utf-8")
 
 
 def find_package() -> Path | None:
@@ -106,6 +150,10 @@ def main() -> int:
     backup = package / ".branding-original"
 
     if args.restore:
+        try:
+            remove_css(package)
+        except OSError as e:
+            print(f"NOTE: the message-time rule could not be removed ({e}).")
         if not backup.is_dir():
             print("Nothing to restore: Open WebUI already shows its own logo.")
             return 0
@@ -116,6 +164,12 @@ def main() -> int:
         shutil.rmtree(backup)
         print("Open WebUI's own logo is back. Restart Open WebUI to see it (SETUP.md, maintenance).")
         return 0
+
+    try:
+        apply_css(package)
+        print("Message times are shown all the time (after the next Open WebUI restart and a browser reload).")
+    except OSError as e:
+        print(f"NOTE: the message times could not be set ({e}). Open WebUI works anyway.")
 
     if not args.logo.is_file():
         print(f"No logo at {args.logo}: Open WebUI keeps its own logo.")

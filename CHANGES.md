@@ -6,6 +6,131 @@ two-model setup (qwen2.5) was replaced in 0.4.0.
 
 ---
 
+## 0.4.3 (December 2026): reports read exactly, a chat that remembers
+
+From a tester's chats: an inventory protocol (PDF) turned into Excel with
+an example file as the template, long chats over a working day, and some
+deliberately tricky questions.
+
+**Reading printed reports**
+- **Two values in one cell are two columns.** "2 St. 33,10 €" (a quantity
+  and a price in one cell) used to be read as the number 233,10. Now the
+  column becomes "Erwartet St." and "Erwartet €". Units only count at the
+  start or end of a cell, so digits are never glued together.
+- **Rows cut by a page break are joined again**, also when the article
+  number is printed on both pages or the amounts stay on the old page.
+  Barcode text that spills into the next row goes back where it belongs.
+- **A category line on top of a cell** ("Zubehör", "Hardware") becomes its
+  own column, named "Warengruppe" when the document uses that word,
+  otherwise "Gruppe". Wrapped lines are joined the way they read
+  ("SIM-Karte", "TN-3480", "1.000 Stück").
+- **Ruled tables in PDFs** with their own text layer are read with
+  PyMuPDF: exact rows, line breaks kept, a 38-page report in seconds.
+  Scans and pages without ruled tables still go through Docling.
+- **Excel with a group row over the header row** (merged "Erwartet" over
+  "St." and "€"): the real header row is used, the group name goes in
+  front ("Erwartet St."), title and note rows become the heading.
+- Checked against a hand-made reference: 123 of 123 rows, every sum to
+  the cent. `scripts/compare_with_reference.py` runs that check for any
+  document and reference Excel.
+
+**Honest answers**
+- **A template is only a layout.** When a download file is made from
+  several files, code checks where its rows really come from. Rows copied
+  from the file the user called the template (Vorlage, Muster, "wie in der
+  Excel") get one corrected run; if they are still copied, no file goes
+  out and the answer says why. The answer says where the rows come from.
+- **Download names are chosen by code** and numbered per chat
+  (`Liste_export.xlsx`, `Liste_export_2.xlsx`), named after the document
+  the data comes from.
+- **"Do the same for this file"** repeats the task with the new file's data (and the same template);
+  documents are not mixed unless the user asks.
+- **Internal names never show:** `d1` becomes the file name, `table4` the
+  table's heading and pages.
+- **When a user says a value is wrong**, the value is looked up again
+  with its page. The model may not blame the document.
+- Export answers are short: what the file holds, how many rows, where
+  they come from. No column lists unless asked.
+
+**Chat memory**
+- **The whole chat goes along with every question.** Until now it was the
+  last 6 messages, cut to 800 characters each, so after three questions
+  the first was gone. Now the newest messages go almost whole, older ones
+  shortened to 1500 characters: about 12000 tokens for answers, 3000 for
+  choosing documents and writing code (SETTINGS.md, "Chat memory").
+- **Long chats are compacted.** When a chat grows long, the model writes
+  notes on its older part in the background, while nobody is waiting.
+  Notes plus the list of every question asked (with times) then replace
+  the old messages; the next notes build on the last ones, so a chat can
+  run all day. Edited chats never get the wrong notes.
+- **Times:** every message carries the time it was sent (from Open
+  WebUI's chat store) and the model gets the current time, so "what did
+  we discuss at 10:33?" works.
+- The model knows the history is this chat. It no longer claims to have
+  "no access to earlier conversations" about the same chat, and never
+  says it made something up that the user says was there.
+
+**Model settings**
+- **Sampling per step from the Qwen4 model card:** exact (temperature 0)
+  for routing and code, calmer settings for answers, the card's values
+  when thinking is on. No presence penalty, because the card names it as
+  a cause of mixed languages.
+- **A Chinese word in a German answer is caught** and the answer
+  rewritten once.
+- **Reply limits per step** (`MAX_TOKENS_*`), so a looping reply cannot
+  block the Mac.
+- `scripts/speed_check.py` measures reading and writing speed on the Mac
+  and suggests the memory sizes.
+
+**Open WebUI**
+- **Message times are always visible**, not only on hover. The setup
+  script puts one rule into Open WebUI's `custom.css` and puts it back
+  after updates; `apply_branding.py --restore` removes it.
+
+**Update:** `git pull`, the setup script, and paste `pipe_function.py`
+into Open WebUI again (it changed). Reload the browser once (Shift +
+reload). Going back: UPDATES.md, section 1.
+
+Checked with: 222 offline tests (80 new), and two real inventory
+protocols against a hand-made reference (kept outside the repo).
+
+---
+
+## 0.4.2 (December 2026): answers first, more people at once
+
+- **The answer comes first.** Notes about an uploaded file (scan quality,
+  values that don't fit a column, duplicate rows) now sit under the
+  answer, folded into a closed "Hinweise zur Datei (n)" / "Notes about the
+  file (n)" dropdown; one click opens it. A file that could not be read at
+  all is still shown above the answer, because it changes what the answer
+  can know. The folded notes are not sent back to the model with later
+  questions.
+- **No long dashes and no emojis in answers.** The prompts ask for it, and
+  every answer is cleaned before it is shown: a dash between numbers
+  becomes a hyphen (3-5), one in a sentence becomes a comma, emojis are
+  removed. A dash in front of a number stays a minus sign (-120,50 €),
+  ranges stay ranges (3-5, Mo-Fr), and symbols that can be real document
+  content (✓, ☐, ★, ©, →) and code stay untouched. The download link reads "Download:" instead
+  of a paperclip. How the model words its answers is otherwise unchanged.
+- **Measure how many people can get an answer at the same time:**
+  `scripts/parallel_check.py` tries more slots (`OLLAMA_NUM_PARALLEL`) at
+  128K and 64K context, checks memory, GPU share, swap and speed, and
+  recommends the best setting. Ollama is put back as it was afterwards,
+  also when the run is stopped or cut off; `.env` changes only with
+  `--apply` (with a backup). SETTINGS.md, "Several
+  people at the same time", explains how to read it.
+- **"Waiting for a colleague" only when every slot is taken.** With more
+  than one slot the status line no longer says "waiting" while a slot is
+  free.
+- Saved copies of `.env` (`.env.*`) are never committed.
+
+**Update:** `git pull`, the setup script, and paste `pipe_function.py`
+into Open WebUI again (it changed). Going back: UPDATES.md, section 1.
+
+Checked with: 142 offline tests (38 new).
+
+---
+
 ## 0.4.1 (December 2026): messy spreadsheets
 
 Found with a real hand-kept inventory sheet, fixed for any file.

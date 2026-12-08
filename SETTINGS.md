@@ -100,8 +100,52 @@ Related:
 - `TEXT_FULL_BUDGET_CHARS` (240000): text documents up to this size go to
   the model whole; longer ones are searched first. Keep it at about
   half of `NUM_CTX` times 4.
-- `HISTORY_MESSAGES` (6): how many earlier messages go along with each
-  question.
+
+### Chat memory
+
+The model has no memory of its own. With every question it gets the open
+chat again as text (about 4 characters per token):
+
+- `HISTORY_BUDGET_CHARS` (48000, about 12000 tokens): what the answer step
+  gets for text and conversation answers.
+- `HISTORY_ROUTER_CHARS` (12000, about 3000 tokens): what choosing the
+  documents and writing table code get. These steps only need to know
+  what the user means, and they run for every table question, so a short
+  version keeps answers fast.
+- `HISTORY_MESSAGES` (6): the newest messages go along almost whole (up to
+  3000 characters each). Older ones are shortened to 1500.
+- `COMPACT_AT` (0.75) and `SUMMARY_MAX_CHARS` (6000): once the part of a
+  chat that has no summary yet is past 75% of `HISTORY_ROUTER_CHARS`, the
+  model writes notes on everything except the newest messages, in the
+  background and only while no question is being answered. When the chat
+  no longer fits, those notes plus the list of every question asked (with
+  times) go along instead of the old messages. The next notes build on
+  the last ones, so this works however long a chat gets. The notes are
+  stored in `storage/chat_memory` (`MEMORY_DIR`), one small file per chat,
+  and are ignored when someone edits an earlier message.
+- Without notes (a summary failed, or the chat was edited) the oldest
+  answers are left out first, then the oldest questions, and the model
+  is told how many messages it cannot see.
+
+Bigger budgets mean a longer word-for-word memory and more waiting before
+the first word. `scripts/speed_check.py` measures how fast this Mac reads
+and suggests both sizes (`logs/speed_check.txt`).
+
+### Model settings per step
+
+Sampling follows the Qwen4 model card (`src/llm.py`, `SAMPLING`):
+temperature 0 for steps checked by code (choosing documents, table code,
+notes), 0.3 for answers from documents, 0.7 for conversation, and the
+card's thinking values whenever thinking is on. The presence penalty stays
+0: the card warns that higher values mix in other languages. An answer that
+still contains Chinese, Japanese or Korean characters not found in the
+question, chat or document is rewritten once.
+
+- `MAX_TOKENS_ROUTER` (1024), `MAX_TOKENS_CODE` (4096), `MAX_TOKENS_ANSWER`
+  (6144): the longest reply per step, so a looping reply stops instead of
+  blocking the Mac. `THINKING_EXTRA_TOKENS` (16384) is added when thinking
+  is on. A cut reply is logged (`reply cut at num_predict`); raise the
+  limit if that shows up for normal questions.
 
 ---
 
@@ -119,17 +163,71 @@ explains how to clean those up.
 
 ## Several people at the same time
 
-Two or more people can use it at once. Answers are produced **one after
-another**: while one answer is being written, the next question waits
-(the status line says so). With about 10 colleagues that's usually a few
-seconds of waiting.
+Everyone can be logged in and chatting at once. What is limited is how
+many **answers are written at the same moment**: `OLLAMA_NUM_PARALLEL`
+(default `1`, one at a time). When all of these "slots" are busy, the next
+question waits its turn and the status line says "Warte auf die vorherige
+Frage eines Kollegen". With a few colleagues that's a few seconds now and
+then.
 
-`OLLAMA_NUM_PARALLEL` (default `1`) lets the model work on two answers at
-the same time. Each extra slot needs memory for its own context: with
-`NUM_CTX=131072` two slots may not fit next to Qwen4. To try it, set
-`OLLAMA_NUM_PARALLEL=2` **and** `NUM_CTX=65536`, run the setup script,
-then watch `ollama ps` and Activity Monitor → Memory while two people
-ask at once. If memory pressure turns red, go back to 1.
+More slots mean less waiting, but they cost two things:
+- **Memory.** Every slot reserves its own working memory for a full
+  context window (`NUM_CTX`). Too many and the model no longer fits on
+  the GPU, or macOS starts swapping to disk; both make everything slow.
+- **Speed per answer.** The slots share the same GPU, so each answer is
+  written more slowly when several run at once.
+
+Don't guess: **measure it** at a quiet time, for example in the evening
+(nobody can use the assistant for the 30 to 60 minutes it runs;
+`caffeinate -i` keeps the Mac awake meanwhile):
+
+```bash
+cd ~/blueprint && caffeinate -i ~/.local/bin/uv run python scripts/parallel_check.py
+```
+
+It tries 1, 2, 3, 4 and 6 slots with a 128K context, then with 64K. For
+each it restarts Ollama with that setting, loads the model, notes the
+memory and asks that many questions at once. It stops going higher as
+soon as a setting doesn't fit or gets too slow. Then it fills every slot
+of the best setting with a long document at the same time, the worst
+case, to be sure it holds. At the end Ollama is put back exactly as it
+was, and the result is saved to `logs/parallel_check.txt`. Nothing
+changes in `.env`.
+
+Stopping it early is safe: Control + C, closing the Terminal window or a
+lost remote connection also put Ollama back. If the Mac loses power in
+the middle, the next run of the script (or of the setup script) does it.
+
+**Reading the table:**
+
+| Column | Meaning | Must be |
+|---|---|---|
+| memory | what the model takes, including working memory for all slots | |
+| GPU | share of the model on the GPU | 100% |
+| free | memory macOS still has free | 15% or more |
+| answer | seconds per answer when every slot asks at once | |
+| slower | compared with one answer alone | less than waiting in line would cost (1.5x for 2 slots, 2x for 3), and never more than 2.5x |
+| result | `ok`, or why this setting failed | `ok` |
+
+The last line is the recommendation, for example:
+```
+Recommendation: 3 question(s) at the same time with a 128K context.
+  .env: OLLAMA_NUM_PARALLEL=3  NUM_CTX=131072  TEXT_FULL_BUDGET_CHARS=240000
+```
+A bigger context is only given up when it buys more slots. To use the
+recommendation, put those three values into `.env` (`open -e
+~/blueprint/.env`) and run `bash scripts/setup_mac.sh`. Or let the script
+do it: add `--apply` and it writes them into `.env` (the old `.env` is
+saved next to it as `.env.before-parallel-check-<date>`), then run the
+setup script.
+
+**Going back:** set `OLLAMA_NUM_PARALLEL=1`, `NUM_CTX=131072` and
+`TEXT_FULL_BUDGET_CHARS=240000` in `.env` (or copy the saved
+`.env.before-parallel-check-...` back to `.env`) and run the setup script.
+
+Signs that it's too much in daily use: Activity Monitor → Memory shows
+memory pressure in yellow or red, or `ollama ps` shows less than
+`100% GPU`. Then go one slot lower.
 
 `SANDBOX_MAX_CONCURRENT` (default `1`) is the number of calculations
 running at once. Calculations take a second or two, so 1 is fine.

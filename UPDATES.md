@@ -51,7 +51,11 @@ git log --oneline -5
 git checkout <the id of the version before>
 bash scripts/setup_mac.sh
 ```
-Back to the newest later: `git checkout main && git pull`.
+If `pipe_function.py` changed in the update, paste the old one into Open
+WebUI again too (`git checkout` already put the old file on disk; SETUP.md
+step 9). If you changed `.env` for the update, put back your copy from
+`~/backups`. Back to the newest later: `git checkout main && git pull`,
+then the setup script and the newest function again.
 
 ---
 

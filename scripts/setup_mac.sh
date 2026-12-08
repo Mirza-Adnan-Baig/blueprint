@@ -177,6 +177,8 @@ if [ -d /Applications/Ollama.app ]; then
 fi
 
 step "8. Starting Ollama as a background service"
+# Written fresh from .env, so a parallel_check.py run that was cut off is undone too.
+rm -f "$REPO_DIR/logs/parallel_check_ollama.plist.bak"
 mkdir -p "$AGENTS" "$REPO_DIR/logs"
 # KEEP_ALIVE -1: the model stays loaded, so answers start at once.
 # MAX_LOADED_MODELS 1: switching models unloads the other (both don't fit).
