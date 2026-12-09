@@ -48,7 +48,7 @@ fi
 HEALTH="$(curl -s http://127.0.0.1:8080/health 2>/dev/null || true)"
 if [ -n "$HEALTH" ]; then
     for key in main fallback; do
-        line="$(printf '%s' "$HEALTH" | "$REPO_DIR/.venv/bin/python" -c "import json,sys; m=json.load(sys.stdin)['models']['$key']; print(('yes ' if m['installed'] else 'no ') + m['name'])" 2>/dev/null)"
+        line="$(printf '%s' "$HEALTH" | "$REPO_DIR/.venv/bin/python" -c "import json,sys; m=json.load(sys.stdin)['models'].get('$key'); print((('yes ' if m['installed'] else 'no ') + m['name']) if m else '')" 2>/dev/null)"
         case "$line" in
             yes*) ok "$key model ${line#yes } is installed";;
             no*)  [ "$key" = main ] && bad "main model ${line#no } is missing (ollama pull ${line#no })" || note "fallback model ${line#no } is missing";;

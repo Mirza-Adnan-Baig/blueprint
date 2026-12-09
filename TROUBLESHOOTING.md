@@ -110,7 +110,7 @@ Open one with `open -e <file>`, or see the end with `tail -50 <file>`.
 
 | You see | Do this |
 |---|---|
-| Qwen3.8 missing in the list (colleagues) | Its visibility is Private (SETUP.md 9.2), or `SHOW_FALLBACK` is off in the Valves. |
+| A second model missing in the list | `FALLBACK_MODEL` is empty in `.env`, `SHOW_FALLBACK` is off in the Valves, or its visibility is Private (SETUP.md 9.2). |
 | Both models missing for colleagues | Visibility (SETUP.md 9.2). |
 | Admin sees no models at all | The function is switched off or its ID isn't `document_intelligence`: Admin Panel → Functions. |
 | `check_system.sh`: model missing | `ollama pull <name from .env>`. |

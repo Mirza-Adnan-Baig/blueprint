@@ -600,10 +600,20 @@ def test_model_not_reachable_is_explained(api, monkeypatch):
 
 # --- Open WebUI function -------------------------------------------------------------------
 
-def test_function_offers_two_models():
+def test_function_offers_one_model_unless_a_second_is_switched_on():
     from pipe_function import Pipe
 
-    assert [p["id"] for p in Pipe().pipes()] == ["main", "fallback"]
+    pipe = Pipe()
+    assert [p["id"] for p in pipe.pipes()] == ["main"]
+    pipe.valves.SHOW_FALLBACK = True
+    assert [p["id"] for p in pipe.pipes()] == ["main", "fallback"]
+
+
+def test_no_second_model_means_the_main_model_answers(api, monkeypatch):
+    monkeypatch.setattr(config, "MODEL_CHOICES", {"main": "big-model"})
+    monkeypatch.setattr(config, "MAIN_MODEL", "big-model")
+    _ask(api, "Hallo", chat="x", model="fallback")
+    assert api.model.calls[-1]["model"] == "big-model"
 
 
 def test_question_and_history_are_recovered_from_open_webui_messages():

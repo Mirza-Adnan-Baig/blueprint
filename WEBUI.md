@@ -125,8 +125,8 @@ launchctl kickstart -k gui/$(id -u)/com.docintel.openwebui
 
 ## 3. Groups and limited rights
 
-Groups decide who sees which model. Example: everyone gets Qwen4, only
-two people get Qwen3.8 for comparison.
+Groups decide who sees which model. Example: with a second model
+installed (SETTINGS.md), only two people get it for comparison.
 
 1. Open `http://localhost:3000/admin/users/groups` (or Admin Panel →
    **Users** → **Groups**) → **+**, name it (for example `Pilot`), add

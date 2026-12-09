@@ -40,7 +40,7 @@ it never changes anything.
 | Open WebUI: database | Users, chats, settings | Only through cleanup (section 4) |
 | Pipeline: document copies / databases | The pipeline's own copy of each document, ready for questions | Yes, a chat then asks for the file again |
 | Pipeline: download files | Excel/CSV made for users | Deleted automatically after 72 hours |
-| AI models | Qwen4, Qwen3.8 | Only models you don't use (`ollama rm`) |
+| AI models | Qwen4 | Only models you don't use (`ollama rm`) |
 
 ---
 

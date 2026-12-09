@@ -6,8 +6,7 @@ Terminal or macOS admin experience. Go from top to bottom and don't skip
 steps. Each step says when another file has more detail.
 
 **What you end up with**
-- Ollama running two AI models on the Mac: **Qwen4** (main) and
-  **Qwen3.8** (second choice)
+- Ollama running the AI model **Qwen4** on the Mac
 - the pipeline service from this project, which reads documents and
   calculates answers
 - Open WebUI, the web page where people attach a document and ask
@@ -173,7 +172,7 @@ Leave Terminal open while it runs. The model download is the slow part
 | 3 | Looks for old Ollama or Open WebUI containers in Docker (normally none). |
 | 4 | **Asks for your Mac password once.** It lets the models use up to 56 GB of memory as GPU memory, stops the Mac from sleeping and makes it start again after a power cut. |
 | 5 to 8 | Checks Homebrew, installs Ollama and starts it as a background service, tuned for this Mac. |
-| 9 | Downloads Qwen4 (about 36 GB) and Qwen3.8 (about 20 GB), and removes old models from earlier versions. |
+| 9 | Downloads Qwen4 (about 36 GB), and removes old models from earlier versions. A second model only if `FALLBACK_MODEL` is set (SETTINGS.md). |
 | 10 | Installs uv, Python 3.12 and the project's packages into `~/blueprint/.venv`. |
 | 11 | Reads a sample invoice once, which downloads the document reader's models. |
 | 12 | Runs the automatic tests. All must pass. |
@@ -263,8 +262,8 @@ In the Functions list, click the gear icon next to Document Intelligence:
 | `API_BASE` | `http://127.0.0.1:8080` | Where the pipeline runs. |
 | `WEBUI_BASE` | `http://127.0.0.1:3000` | Where download files (CSV, Excel) are stored for users. |
 | `THINKING` | `off` | **The Thinking switch.** `off` is fast. `low` or `high` makes the model think before answering: slower, sometimes better on hard questions. Change it here any time; it applies to the next question. SETTINGS.md, "Thinking". |
-| `MAIN_LABEL`, `FALLBACK_LABEL` | as they are | The names in the model list. |
-| `SHOW_FALLBACK` | on | Off hides the second model for everyone. |
+| `MAIN_LABEL` | as it is | The name in the model list. |
+| `SHOW_FALLBACK`, `FALLBACK_LABEL` | off | Only for a second model (SETTINGS.md, "Try a second model"). |
 | the `..._SECONDS` settings | as they are | Waiting times. |
 
 Click **Save**.
@@ -273,8 +272,8 @@ Click **Save**.
 New models are visible only to admins until you change this.
 
 1. Open `http://localhost:3000/admin/settings/models` (or: Admin Panel →
-   **Settings** → **Models**). You see **Dokumente (Qwen4)** and
-   **Dokumente (Qwen3.8)**, both marked **Private**.
+   **Settings** → **Models**). You see **Dokumente (Qwen4)**, marked
+   **Private**.
 2. Click the pencil next to **Dokumente (Qwen4)**.
 3. Click **Access** (top right) → change **Private** to **Public** →
    close the small window.
@@ -283,9 +282,6 @@ New models are visible only to admins until you change this.
    scans. Preload files must stay off, or Open WebUI runs its own,
    inaccurate document search.)
 5. Click **Save & Update**.
-6. Do the same for **Dokumente (Qwen3.8)** if colleagues should be able
-   to pick it too. If you leave it Private, only you can use it, which is
-   handy for comparing the two models.
 
 ---
 
@@ -298,7 +294,7 @@ cp ~/blueprint/samples/* ~/Desktop/
 If macOS asks whether Terminal may access the Desktop, click **Allow**.
 
 1. Start a **New Chat**. Next to the message box it says **Dokumente
-   (Qwen4)**: that's the model. Click it to switch to Qwen3.8.
+   (Qwen4)**: that's the model.
 2. Click **+** in the message box → **Upload Files** → pick
    `lager_beispiel.csv`.
 3. Ask these, one message at a time:

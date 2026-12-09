@@ -8,10 +8,9 @@ Only this one file is needed there. The pipeline service runs separately.
 
 What it does:
 
-- It offers TWO entries in the model dropdown: the main model (Qwen4) and
-  the fallback model (Qwen3.8). Both use the same document system; only
-  the model that thinks and writes differs. The labels are settings
-  (valves) of this function.
+- It offers the main model (Qwen4) in the model dropdown, and a second
+  model only when SHOW_FALLBACK is on and FALLBACK_MODEL is set in .env.
+  The labels are settings (valves) of this function.
 - It reads the uploaded files of a message and hands them to the pipeline
   service, then asks the question. A chat can hold many documents; the
   service decides which one a question is about, or asks back.
@@ -329,7 +328,7 @@ class Pipe:
         )
         MAIN_LABEL: str = Field(default="Dokumente (Qwen4)", description="Name of the main entry in the model list")
         FALLBACK_LABEL: str = Field(default="Dokumente (Qwen3.8)", description="Name of the second entry in the model list")
-        SHOW_FALLBACK: bool = Field(default=True, description="Show the second model in the model list")
+        SHOW_FALLBACK: bool = Field(default=False, description="Show the second model in the model list (only if FALLBACK_MODEL is set in .env)")
         INGEST_TIMEOUT_SECONDS: int = Field(default=3600, description="Longest wait for reading one document")
         QUERY_TIMEOUT_SECONDS: int = Field(default=1800, description="Longest wait for one answer")
         STATUS_EVERY_SECONDS: int = Field(default=10, description="How often the status line updates")

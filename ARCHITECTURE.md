@@ -53,7 +53,7 @@ Open WebUI's licence allows the custom logo for up to 50 users.
 | Part | Where | Job |
 |---|---|---|
 | Open WebUI 0.13.5 | `~/.local/bin/open-webui`, data in `~/open-webui-data`, port 3000 (network) | Web UI, accounts, chats, file uploads. Locked by environment variables (WEBUI.md). |
-| Pipe function | `openwebui/pipe_function.py`, pasted into Open WebUI | A manifold: offers two models (`document_intelligence.main` and `.fallback`), passes files and questions to the pipeline, shows status, publishes downloads. |
+| Pipe function | `openwebui/pipe_function.py`, pasted into Open WebUI | A manifold: offers the model (`document_intelligence.main`, and `.fallback` if a second model is set), passes files and questions to the pipeline, shows status, publishes downloads. |
 | Pipeline service | `src/pipeline_api.py` (FastAPI, uvicorn), 127.0.0.1:8080 | Reading, storing, routing, calculating, answering. |
 | Ollama | Homebrew, 127.0.0.1:11434 | Runs the MLX models. `KEEP_ALIVE=-1`, one model loaded at a time. |
 | Background jobs | launchd agents `com.docintel.*` | pipeline, ollama, openwebui, gc (hourly), storage (weekly). |

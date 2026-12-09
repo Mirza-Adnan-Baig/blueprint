@@ -24,35 +24,31 @@ you which ones.
 
 ## Models
 
-### Switch for one chat
-Next to the message box it says **Dokumente (Qwen4)**. Click it and pick
-**Dokumente (Qwen3.8)**. That chat then uses Qwen3.8. Only one model fits
-in memory at a time, so the first answer after switching takes a minute
-while the other model loads.
+One model answers everything: `MAIN_MODEL` in `.env` (Qwen4). There is no
+second model by default (`FALLBACK_MODEL=` empty), which saves its disk
+space. The model list in Open WebUI shows one entry, **Dokumente (Qwen4)**.
 
-### Which one is the default for everyone
-New chats start with the **main** model (`MAIN_MODEL` in `.env`). To make
-the other one the default:
-1. In `.env`, swap the two names:
-   ```
-   MAIN_MODEL=qwen3.8:27b
-   FALLBACK_MODEL=qwen4:35b-a3b-nvfp4
-   ```
-2. In Open WebUI, Admin Panel → **Functions** → gear next to Document
-   Intelligence: swap `MAIN_LABEL` and `FALLBACK_LABEL` too, so the
-   names in the list match. Save.
-3. Run the setup script.
+### Try a second model
+1. `ollama pull <model-name>`
+2. In `.env`: `FALLBACK_MODEL=<model-name>`, then run the setup script.
+3. In Open WebUI, Admin Panel → **Functions** → gear next to Document
+   Intelligence: switch `SHOW_FALLBACK` on and set `FALLBACK_LABEL`.
+   Save.
+4. `scripts/model_check.py` compares both on the sample documents.
 
-`scripts/model_check.py` compares both models on the sample documents and
-tells you which did better. Run it after any model change.
+Only one model fits in memory at a time, so the first answer after
+switching takes a minute while the other model loads. To make the other
+one the default, swap the names in `MAIN_MODEL` and `FALLBACK_MODEL` and
+the two labels in the Valves.
 
-### Try a different model
+### Remove the second model
 ```bash
-ollama pull <model-name>
+cd ~/blueprint && sed -i '' 's/^FALLBACK_MODEL=.*/FALLBACK_MODEL=/' .env && ollama rm <model-name> && bash scripts/setup_mac.sh
 ```
-Put the name after `FALLBACK_MODEL=` in `.env`, change `FALLBACK_LABEL`
-in the Valves, run the setup script, then `model_check.py`. Keep the
-memory budget in mind: the model **plus** its context must stay under
+Then switch `SHOW_FALLBACK` off in the Valves, if it was on.
+
+### Model size
+Keep the memory budget in mind: the model **plus** its context must stay under
 about 50 GB. `ollama ps` shows what a loaded model really uses. Remove a
 model you no longer need with `ollama rm <model-name>`.
 

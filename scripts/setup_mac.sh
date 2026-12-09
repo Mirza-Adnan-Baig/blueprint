@@ -64,7 +64,7 @@ step "1. Checking this Mac"
 [ "$(uname -m)" = "arm64" ] || fail "this is not an Apple Silicon Mac (uname -m says $(uname -m))."
 MEMORY_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 echo "OK: Apple Silicon, macOS $(sw_vers -productVersion), ${MEMORY_GB} GB memory."
-[ "$MEMORY_GB" -ge 60 ] || echo "NOTE: less than 64 GB memory. The main model may not fit; use the fallback (SETTINGS.md)."
+[ "$MEMORY_GB" -ge 60 ] || echo "NOTE: less than 64 GB memory. The main model may not fit; use a smaller MAIN_MODEL (SETTINGS.md)."
 
 step "2. Settings file (.env)"
 if [ ! -f .env ]; then
@@ -77,7 +77,7 @@ else
     done
 fi
 MAIN_MODEL="$(env_get MAIN_MODEL qwen4:35b-a3b-nvfp4)"
-FALLBACK_MODEL="$(env_get FALLBACK_MODEL qwen3.8:27b)"
+FALLBACK_MODEL="$(env_get FALLBACK_MODEL "")"
 NUM_CTX="$(env_get NUM_CTX 131072)"
 NUM_PARALLEL="$(env_get OLLAMA_NUM_PARALLEL 1)"
 OPENWEBUI_VERSION="$(env_get OPENWEBUI_VERSION 0.13.5)"
@@ -86,7 +86,7 @@ ADMIN_CHAT_ACCESS="$(env_get OPENWEBUI_ADMIN_CHAT_ACCESS true)"
 [ "$ADMIN_CHAT_ACCESS" = "false" ] || ADMIN_CHAT_ACCESS="true"
 WEBUI_DATA="$(env_get OPENWEBUI_DATA_DIR "$HOME/open-webui-data")"
 WEBUI_DATA="${WEBUI_DATA/#\~/$HOME}"
-echo "Main model: $MAIN_MODEL   Fallback: $FALLBACK_MODEL   Context: $NUM_CTX   Open WebUI: $OPENWEBUI_VERSION"
+echo "Main model: $MAIN_MODEL   Fallback: ${FALLBACK_MODEL:-none}   Context: $NUM_CTX   Open WebUI: $OPENWEBUI_VERSION"
 
 step "3. Looking for Ollama running inside Docker"
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -220,7 +220,9 @@ esac
 
 step "9. Downloading the models (large, can take a long time)"
 "$OLLAMA_BIN" pull "$MAIN_MODEL" || fail "could not download $MAIN_MODEL. Check the name in .env and the internet connection."
-"$OLLAMA_BIN" pull "$FALLBACK_MODEL" || echo "NOTE: could not download the fallback $FALLBACK_MODEL. The main model still works."
+if [ -n "$FALLBACK_MODEL" ]; then
+    "$OLLAMA_BIN" pull "$FALLBACK_MODEL" || echo "NOTE: could not download the fallback $FALLBACK_MODEL. The main model still works."
+fi
 for old in $OLD_MODELS; do
     if "$OLLAMA_BIN" list | awk '{print $1}' | grep -qx "$old"; then
         "$OLLAMA_BIN" rm "$old" && echo "Removed the old model $old."

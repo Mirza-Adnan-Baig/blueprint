@@ -81,6 +81,9 @@ deliberately tricky questions.
   block the Mac.
 - `scripts/speed_check.py` measures reading and writing speed on the Mac
   and suggests the memory sizes.
+- **No second model by default.** `FALLBACK_MODEL` is empty, nothing extra
+  is downloaded and the model list shows one entry. Removing an installed
+  one: SETTINGS.md, "Remove the second model".
 
 **Open WebUI**
 - **Message times are always visible**, not only on hover. The setup
@@ -91,7 +94,7 @@ deliberately tricky questions.
 into Open WebUI again (it changed). Reload the browser once (Shift +
 reload). Going back: UPDATES.md, section 1.
 
-Checked with: 222 offline tests (80 new), and two real inventory
+Checked with: 223 offline tests (81 new), and two real inventory
 protocols against a hand-made reference (kept outside the repo).
 
 ---

@@ -132,6 +132,7 @@ def main() -> int:
         return 1
 
     keys = ["main", "fallback"] if args.model == "both" else [args.model]
+    keys = [k for k in keys if k in health["models"]]
     out: list[str] = [f"Model check {time.strftime('%Y-%m-%d %H:%M')}, thinking {args.thinking}"]
     scores = {}
     for key in keys:

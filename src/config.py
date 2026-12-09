@@ -30,12 +30,12 @@ def _bool(name: str, default: str) -> bool:
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 
-# The two models offered in Open WebUI's model dropdown. "main" is the
-# default, "fallback" the second choice. One model answers everything:
-# routing, code, text answers and normal chat.
+# The model that answers everything: routing, code, text answers and chat.
+# FALLBACK_MODEL is an optional second model for the dropdown; empty (the
+# default) means none is installed, and a request for it uses MAIN_MODEL.
 MAIN_MODEL = os.environ.get("MAIN_MODEL", "qwen4:35b-a3b-nvfp4")
-FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "qwen3.8:27b")
-MODEL_CHOICES = {"main": MAIN_MODEL, "fallback": FALLBACK_MODEL}
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "").strip()
+MODEL_CHOICES = {"main": MAIN_MODEL, **({"fallback": FALLBACK_MODEL} if FALLBACK_MODEL else {})}
 
 # Context window per request, in tokens. Big documents never go into the
 # prompt whole (tables live in DuckDB, long text is searched first), so this
