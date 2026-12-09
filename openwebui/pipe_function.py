@@ -354,7 +354,9 @@ class Pipe:
     ) -> str:
         question = question_from(body)
         history = history_from(body, times=await message_times(__chat_id__) if not __task__ else None)
-        previous = next((detect_language(m["content"]) for m in reversed(history) if m["role"] == "user"), "de")
+        previous = "de"
+        for m in [m for m in history if m["role"] == "user"][-10:]:
+            previous = detect_language(m["content"], previous)
         language = detect_language(question, previous)
         text = TEXT[language]
 

@@ -60,7 +60,7 @@ import compaction
 import registry
 from chat_memory import format_history
 from execution_sandbox import run_generated_code
-from language import LANGUAGE_NAMES, detect_language
+from language import LANGUAGE_NAMES, chat_language, detect_language
 from smart_router import IngestError, ingest_file, warm_converter
 from table_check import notice_text
 from tidy import tidy
@@ -122,10 +122,7 @@ def _foreign_script(answer: str, context: str) -> bool:
 
 
 def _previous_language(history: list[dict]) -> str | None:
-    for message in reversed(history):
-        if message.get("role") == "user" and message.get("content"):
-            return detect_language(str(message["content"]))
-    return None
+    return chat_language([str(m["content"]) for m in history if m.get("role") == "user" and m.get("content")])
 
 
 def _extract_code(text: str) -> str | None:
@@ -559,7 +556,9 @@ def _passages(selected, terms: list[str], question: str) -> tuple[str, bool]:
 
 
 def _guard_language(model, answer: str, language: str, context: str = "") -> str:
-    wrong_language = len(answer) >= 40 and detect_language(answer, previous=language) != language
+    # In another language the model follows the user; only other scripts are checked.
+    wrong_language = (language in ("en", "de") and len(answer) >= 40
+                      and detect_language(answer, previous=language) != language)
     foreign = _foreign_script(answer, context)
     if not wrong_language and not foreign:
         return answer
@@ -587,9 +586,9 @@ def query(request: QueryRequest):
 
 def _query(request: QueryRequest, started: float):
     question = request.question.strip()
-    language = request.language if request.language in ("en", "de") else detect_language(
-        question, previous=_previous_language(request.history)
-    )
+    # Decided here for every question; the function's own guess (request.language)
+    # only picks its status lines.
+    language = detect_language(question, previous=_previous_language(request.history))
     language_name = LANGUAGE_NAMES[language]
     model = config.MODEL_CHOICES.get(request.model, config.MAIN_MODEL)
     thinking = (request.thinking or config.THINKING_DEFAULT).lower()

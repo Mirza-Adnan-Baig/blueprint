@@ -34,6 +34,11 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 # FALLBACK_MODEL is an optional second model for the dropdown; empty (the
 # default) means none is installed, and a request for it uses MAIN_MODEL.
 MAIN_MODEL = os.environ.get("MAIN_MODEL", "qwen4:35b-a3b-nvfp4")
+
+# The name the assistant gives itself. Empty = the name shown in Open WebUI
+# (WEBUI_NAME), so the chat and the page use the same name.
+ASSISTANT_NAME = (os.environ.get("ASSISTANT_NAME", "").strip()
+                  or os.environ.get("WEBUI_NAME", "").strip() or "Document Assistant")
 FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "").strip()
 MODEL_CHOICES = {"main": MAIN_MODEL, **({"fallback": FALLBACK_MODEL} if FALLBACK_MODEL else {})}
 

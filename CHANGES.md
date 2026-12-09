@@ -81,6 +81,13 @@ deliberately tricky questions.
   block the Mac.
 - `scripts/speed_check.py` measures reading and writing speed on the Mac
   and suggests the memory sizes.
+- **Name and languages.** The assistant introduces itself by the name
+  shown in Open WebUI (`WEBUI_NAME`, or `ASSISTANT_NAME`) as an everyday
+  assistant that is strongest with internal documents. German stays
+  German, also for short or noun-only messages; a full sentence in
+  another language gets an answer in that language, and a message it
+  cannot understand gets "I don't understand" instead of a guess. It no
+  longer talks about "language settings" or shows its reasoning.
 - **No second model by default.** `FALLBACK_MODEL` is empty, nothing extra
   is downloaded and the model list shows one entry. Removing an installed
   one: SETTINGS.md, "Remove the second model".
@@ -94,7 +101,7 @@ deliberately tricky questions.
 into Open WebUI again (it changed). Reload the browser once (Shift +
 reload). Going back: UPDATES.md, section 1.
 
-Checked with: 223 offline tests (81 new), and two real inventory
+Checked with: 239 offline tests (97 new), and two real inventory
 protocols against a hand-made reference (kept outside the repo).
 
 ---

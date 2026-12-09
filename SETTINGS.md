@@ -58,6 +58,17 @@ than the older GGUF format. Prefer an MLX version when there is one.
 
 ---
 
+## Name and languages
+
+The assistant calls itself by `ASSISTANT_NAME` in `.env`; when that is
+empty, by `WEBUI_NAME` (the name on the login page), so both match.
+
+Every question's language is decided in code (`src/language.py`): German
+or English by their common words, and German when unsure. A full sentence
+(five words or more) in another language, or another script (Arabic,
+Cyrillic, ...), gets an answer in that language; short follow-ups keep
+the language of the chat. Status lines stay German or English.
+
 ## Thinking
 
 Thinking means the model reasons step by step before it answers. It
